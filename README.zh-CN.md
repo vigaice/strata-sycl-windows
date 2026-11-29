@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-Strata 在 Windows 上针对 Intel GPU 的推理引擎：用 MSVC / clang-cl 工具链构建的 SYCL 后端，按引擎组件格式打包，供桌面客户端加载。
+Strata 在 Windows 上针对 Intel GPU 的推理引擎：用 MSVC / clang-cl 工具链构建的 SYCL 后端，按引擎组件格式打包，供桌面客户端加载。0.1.70 发布包含两个组件，按模型家族分工：`strata.exe` 跑 Qwen3.8-Flash-Next，`strata-inkling.exe` 跑 Inkling-2-Mini。
 
 > **这是派生分支，不是官方发布。**
 > 本仓库只包含 [Niko1221/Strata](https://github.com/Niko1221/Strata) 在提交
@@ -41,7 +41,7 @@ clang-cl、动态 CRT、没有 `sysfs`），上游有两处对驱动的假设在
 | --- | --- |
 | `engine/` | 引擎本体：全部后端、SYCL 内核、宿主运行时、测试 |
 | `tools/packaging/` | 从二进制产物组装引擎组件的打包工具 |
-| `scripts/` | Windows 辅助脚本：构建、运行时 DLL 收集、oneAPI 安装 |
+| `scripts/` | Windows 辅助脚本：两套构建、运行时 DLL 收集、oneAPI 安装 |
 | `patches/terminal-vision-crt-sse41.patch` | 影像工具所需的两处 `CMakeLists.txt` 改动。该工具位于 `terminal/`，本分支未收录 |
 
 ### 刻意未收录的部分
@@ -52,6 +52,56 @@ clang-cl、动态 CRT、没有 `sysfs`），上游有两处对驱动的假设在
   「`strata_control` 依赖」一节。
 - `engine/cmake/strata_gpu_engine.cmake` 中有少数测试 target 引用了 `terminal/tools/*`（IQ 夹具生成器、
   HIP 调优工具）。这些 target 只在对应后端与测试开启时才注册，SYCL 构建不需要它们。
+
+## 发布包：两个引擎组件
+
+0.1.70 的发布是一个完整包，内含两个组件。两个模型家族不共用同一个程序，所以组件也必须分开。
+组件是客户端安装、签名、启动的单位；`strata-inkling` 属于 **shape 引擎**，它只放在 Strata 引擎旁边，
+从不替换它。
+
+| | Strata 引擎 | Inkling 引擎 |
+| --- | --- | --- |
+| 组件 id | `strata-engine` | `strata-inkling`（`shape: inkling2`） |
+| 入口 | `strata.exe` | `strata-inkling.exe` |
+| 同目录附带 | `strata-device.exe`、`strata-vision.exe` | 无 |
+| 运行库 | SYCL、oneMKL、TBB、VC | SYCL、VC（不链 oneMKL） |
+| 清单内文件数 | 26 | 19 |
+| 占用空间 | 466.05 MiB | 228.74 MiB |
+| 跑的模型 | Qwen3.8-Flash-Next（`qwen4exp`） | Inkling-2-Mini（`inkling2`） |
+
+有两项界面能选的模型本包刻意不含，免得被当成漏打包：Qwen3.6-35B-A3B 需要 `qwen35moe` 家族，而上游只有
+CUDA 实现（`engine/src/qwen35/` 下全是 `.cu`）；Tencent Hy4-Flash 需要 `strata-hy4` 程序，本分支不构建。
+因此 `strata.exe --families` 仍只回答 `qwen4exp`，装上 Inkling 也不改变这一点。
+
+### 目录结构
+
+```
+strata-0.1.70-windows-x86_64-sycl-complete\
+├─ install.ps1
+├─ README.md
+├─ NOTICE
+└─ components\
+   ├─ engine\0.1.70-windows-x86_64-sycl\                       strata-engine
+   └─ shapes\inkling2\engine\0.1.70-windows-x86_64-sycl\       strata-inkling
+```
+
+`components\` 与客户端的组件目录同构，两棵子树照原样复制即可：
+
+```powershell
+pwsh -File .\install.ps1                 # 两个都装
+pwsh -File .\install.ps1 -EngineOnly     # 只装 Strata 引擎
+pwsh -File .\install.ps1 -DryRun         # 只报告，不写磁盘
+```
+
+默认目标是 `%LOCALAPPDATA%\Strata\components`，用 `-ComponentsDir` 可改。装完 `strata components engines`
+会列出 `0.1.70 sycl` 与 `inkling2 → 0.1.70 sycl`。
+
+本包不能用 `strata components install-file` 安装：那条命令要求压缩包根目录就是清单，且一次只装一个组件。
+需要命令行安装时，用同一发布页上的扁平包 `strata-engine-0.1.70-windows-x86_64-sycl.zip`。
+
+包内约 225 MiB 是同一份 SYCL 运行的重复。这是有意的：客户端只把组件自己的目录放进库搜索路径
+（`engine_component.package_lib_dirs` 只认本目录与 `BUILD.json` 里不含 `..` 的 `lib_dirs`），两个组件
+无法共用一份 DLL。借用 Strata 引擎 DLL 的 shape 引擎会以 `0xC0000135` 退出，且没有任何提示。
 
 ## 移植改动，分五组
 
@@ -66,6 +116,7 @@ clang-cl、动态 CRT、没有 `sysfs`），上游有两处对驱动的假设在
 | `NOMINMAX`、`WIN32_LEAN_AND_MEAN`、`_CRT_SECURE_NO_WARNINGS` | `windows.h` 的 min/max 宏会破坏 `std::numeric_limits<>::min()` |
 | 前端为 MSVC 时用 `/fp:precise`、`/Qmkl=sequential` | 这是 `-fp-model=precise` 与 `-qmkl=sequential` 在 clang-cl 下的写法 |
 | `quant.cmake` 的 `Clang` 判断加入 `IntelLLVM` | AVX-512 目标需要 `/clang:-mavx512vnni`，而 icx 报的是 `IntelLLVM`，不是 `Clang` |
+| `engine/src/inkling2/CMakeLists.txt` 的同一处判断 | 同样的原因，作用于 Inkling 引擎的 AVX-512 目标（`sk_codecs_avx512.cpp`、`dot_avx512.cpp`、`act_avx512.cpp`） |
 | `s2_expert_grouped.dp.cpp` 加 `-ffp-contract=off` | 乘加分别舍入，与其他后端保持一致 |
 | `strata.exe` 链接 `strata-utf8.manifest` | 在非 UTF-8 代码页下仍能输出 UTF-8 控制台文本 |
 | `quant/internal.hpp` 用按位构造的 2 的幂替换 `std::ldexp` | icx 2026.1 会把静态初始化器留成运行期的 `ldexpf` 调用，链接报 `LNK2019: __imp_ldexpf` |
@@ -133,6 +184,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-sycl-windows.p
 
 默认值：`STRATA_PORTABLE=ON`、`STRATA_SYCL_PARITY=OFF`、JIT、四路并行。
 
+### Inkling 引擎
+
+`strata-inkling` 是第二个独立的 CMake 工程（`engine/src/inkling2`），不是 `engine/` 的 target：根工程开了
+`STRATA_ENABLE_SYCL` 之后只会 `add_subdirectory(sycl)` 然后返回，`inkling2` 那棵树根本不在配置范围内。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-inkling-windows.ps1 -OneApiVersion 2026.2 -Jobs 6
+```
+
+它传下去的核心参数：
+
+```
+-S engine/src/inkling2 -G Ninja -DCMAKE_CXX_COMPILER=icx
+-DSTRATA_ENABLE_SYCL=ON -DSTRATA_SYCL_NO_ONEMKL=ON
+-DSTRATA_SYCL_TARGETS=spir64 -DCMAKE_BUILD_TYPE=Release
+```
+
+源码需要改一处，已并入移植：`engine/src/inkling2/CMakeLists.txt` 用 `STREQUAL "Clang"` 判断 AVX-512 文件，
+而 icx 报的是 `IntelLLVM`，于是这些文件只拿到 `/arch:AVX512`，编译报 *requires target feature avx512vnni*。
+移植改为 `Clang|IntelLLVM`，与 `quant.cmake` 已有的同源修正一致。Inkling 不链 oneMKL，它的包既不需要
+`mkl_*.dll`，也不需要 `tbb12.dll`。
+
 ## 打包
 
 ```powershell
@@ -163,8 +236,36 @@ python tools\packaging\package_engine.py --verify out\engine\0.1.70-windows-x86_
 
 一个引擎组件必须同时具备 `strata.exe`、`strata-device.exe`、`strata-vision.exe`，缺任一个客户端都不收。
 
-0.1.70 的构建产物作为附件放在[发布页](https://github.com/vigaice/strata-sycl-windows/releases)，只有需要
-改动时才要自己构建。该包用本机密钥签名，说明见「已知限制」。
+### Inkling 组件
+
+同一个工具，多一个开关。`--shape inkling2` 会写出 shape 引擎的清单（`id strata-inkling`、
+`"shape": "inkling2"`），入口定为 `strata-inkling.exe`，并去掉对 `strata-vision` 的要求——Inkling 运行器
+自己读图：
+
+```powershell
+# 1. 把 SYCL 运行时收集到 strata-inkling.exe 旁
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-runtime.ps1 `
+    -BuildDir build-inkling-windows
+
+# 2. 生成许可说明，写进 build-inkling-windows
+python tools\packaging\add_notices.py build-inkling-windows `
+    --oneapi "C:\Program Files (x86)\Intel\oneAPI"
+
+# 3. 组装为 inkling2 形状的引擎组件
+python tools\packaging\package_engine.py --src build-inkling-windows `
+    --backend sycl --version 0.1.70 --platform windows-x86_64 --arch spir64 `
+    --shape inkling2 --build-id 4560d0379348-inkling `
+    --out out\shapes\inkling2\engine --include "licenses/*" `
+    --search "C:\Program Files (x86)\Intel\oneAPI\2026.2\bin"
+
+# 4. 校验
+python tools\packaging\package_engine.py --verify out\shapes\inkling2\engine\0.1.70-windows-x86_64-sycl
+```
+
+`--include "licenses/*"` 只能带上已经存在的文件：跳过第 2 步，包里就只有微软那份说明，没有 Intel 运行时的。
+
+0.1.70 的构建产物以**一个完整包**的形式放在[发布页](https://github.com/vigaice/strata-sycl-windows/releases)，
+只有需要改动时才要自己构建。该包用本机密钥签名，说明见「已知限制」。
 
 ### `strata_control` 依赖
 
@@ -187,16 +288,21 @@ $env:PYTHONPATH = "C:\path\to\upstream\Strata\terminal"
 | 显卡 | Intel Arc B580（Xe2 / Battlemage），WDDM |
 | 系统 | Windows 11 |
 | 工具链 | oneAPI 2026.2、MSVC 14.44、Ninja |
-| 模型 | Qwen3.8-Flash-Next 的一个微调版（Swift 1.5），IQ3_S |
+| 模型 | Qwen3.8-Flash-Next 的一个微调版（Swift 1.5），IQ3_S；Inkling-2-Mini SQ-15 |
 
 - **0.1.70**，2026-11-28 构建并实测：`strata-device` 在 1.7 秒内列出 B580，`usm_host` 与 `usm_device`
   均为 true；`strata-vision` 编码测试图用 7–8 秒，输出与 0.1.68 构建的结果逐字节相同，说明影像链路在两版
   之间没有位移；`strata.exe` 解码 32 个 token，24.7 tok/s，草稿接受率 0.724。
+- **同一张卡上的 Inkling-2-Mini SQ-15**，2026-11-29：`strata-inkling --selfcheck` 通过，
+  `backend=sycl (Intel(R) Arc(TM) B580 Graphics, 11 GiB, SG16)`；模型 5.34 秒载入，3072 个专家中 1913 个
+  进显存（7.07 GiB，3 个 slab），另 1159 个由主机 USM 承担；单槽预填充 76.2 tok/s、解码 16.2 tok/s。
+  12 GB 显存装不下全部专家，planner 按既定规则切混合模式（主机侧 8 个 AVX2 线程），这是这种容量下的正常
+  行为，不是故障。
 - **0.1.68**，连续 18 轮多轮对话：峰值 RSS 48.9 GB，各轮极差 47 MB，无丢弃窗口，无
   `did not finish within` 超时。解码吞吐 17.5–42.4 tok/s，随草稿接受率（0.232–0.703）变化，不是缺陷。
   影像同图 GPU 与 CPU 的 RMS 为 4.8e-4；两张不同图片的 GPU 间 RMS 为 3.4e-2，相差 71 倍。
-- 三个可执行程序在 14 个环境变量、三项目录的 `PATH`（`组件目录;System32;Windows`）下可运行，即 oneAPI
-  已卸载的状态。
+- 两个引擎都在 14 个环境变量、三项目录的 `PATH`（`组件目录;System32;Windows`）下可运行，即 oneAPI
+  已卸载的状态。0.1.70 复测过，`strata-inkling` 同样通过。
 
 ## 跟进上游新版本
 
@@ -246,7 +352,12 @@ git add -A && git commit -m "Replay the Windows SYCL port onto <new-sha>"
   接受该压缩包。由此有两点后续事项：Control 组件更新会替换 `update_keys.json`，需重新加入信任；别的机器
   若不信任同一把公钥，仍会拒绝此包。
 - **图片对话未做端到端验证。** 只单独测了影像程序，未通过客户端发起带图对话。
-- 「实测配置」中的数字来自一台机器、一个模型，不构成基准测试。
+- **Inkling 只在一张卡上验过**，即 B580。它的 Intel Arc「FAST」集在上游被对 Battlemage 强制关闭
+  （`intel_gpu_bmg_g21/g31` 一律转 EXACT 集，起因是 FAST 在 Arc Pro B70 上丢了设备），所以 B580 跑的是
+  EXACT 集：结果不缺东西，只是那 5 项可选加速没被用上。
+- **Inkling 的草稿器默认不启用。** `dflash2.safetensors` 随模型一起放，引擎只在启动参数给
+  `--draft dflash2` 时才加载。
+- 「实测配置」中的数字来自一台机器、两个模型，不构成基准测试。
 
 ## 许可
 

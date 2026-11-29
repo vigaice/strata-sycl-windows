@@ -3,7 +3,9 @@
 **English** | [简体中文](README.zh-CN.md)
 
 Strata's inference engine for Intel GPUs on Windows: the SYCL backend built with the MSVC / clang-cl
-toolchain, packaged as an engine component the desktop client can load.
+toolchain, packaged as the engine components the desktop client loads. The 0.1.70 release carries two of
+them, one per model family: `strata.exe` for Qwen3.8-Flash-Next and `strata-inkling.exe` for
+Inkling-2-Mini.
 
 > **This is a derived branch, not an official release.**
 > It carries only the engine subtree of [Niko1221/Strata](https://github.com/Niko1221/Strata) at commit
@@ -46,7 +48,7 @@ GitHub writes when a repository is created; the import replaces the LICENSE temp
 | --- | --- |
 | `engine/` | the engine: all backends, the SYCL kernels, the host runtime, the tests |
 | `tools/packaging/` | the packaging tools that build an engine component from the binaries |
-| `scripts/` | Windows helper scripts: build, runtime DLL collection, oneAPI install |
+| `scripts/` | Windows helper scripts: both builds, runtime DLL collection, oneAPI install |
 | `patches/terminal-vision-crt-sse41.patch` | the two `CMakeLists.txt` edits the vision tool needs; that tool lives in `terminal/`, which this branch does not carry |
 
 ### What is deliberately not here
@@ -61,6 +63,60 @@ part of this branch. Two consequences worth knowing before you build:
   fixture generator, the HIP tuning tools). Those targets only register when the matching backend and
   tests are enabled; the SYCL build does not need them.
 
+## The release: two engine components
+
+The 0.1.70 release is one complete package with two components, because the two model families do not
+share a program. A component is what the client installs, signs and starts; `strata-inkling` is a *shape*
+engine, which means it lives beside the Strata engine and never replaces it.
+
+| | Strata engine | Inkling engine |
+| --- | --- | --- |
+| Component id | `strata-engine` | `strata-inkling` (`shape: inkling2`) |
+| Entry point | `strata.exe` | `strata-inkling.exe` |
+| Beside it | `strata-device.exe`, `strata-vision.exe` | — |
+| Runtime | SYCL, oneMKL, TBB, VC | SYCL, VC (no oneMKL) |
+| Files in its manifest | 26 | 19 |
+| Size on disk | 466.05 MiB | 228.74 MiB |
+| Runs | Qwen3.8-Flash-Next (`qwen4exp`) | Inkling-2-Mini (`inkling2`) |
+
+Two models the client offers are deliberately not covered, so that their absence is not read as a
+packaging mistake: Qwen3.6-35B-A3B needs the `qwen35moe` family, whose only implementation is CUDA
+(`engine/src/qwen35/` holds `.cu` files only), and Tencent Hy4-Flash needs a `strata-hy4` program this
+branch does not build. `strata.exe --families` therefore still answers `qwen4exp`, and adding Inkling does
+not change it.
+
+### Layout
+
+```
+strata-0.1.70-windows-x86_64-sycl-complete\
+├─ install.ps1
+├─ README.md
+├─ NOTICE
+└─ components\
+   ├─ engine\0.1.70-windows-x86_64-sycl\                       strata-engine
+   └─ shapes\inkling2\engine\0.1.70-windows-x86_64-sycl\       strata-inkling
+```
+
+`components\` mirrors the client's own component folder, so the two subtrees go where they are:
+
+```powershell
+pwsh -File .\install.ps1                 # both components
+pwsh -File .\install.ps1 -EngineOnly     # Strata engine only
+pwsh -File .\install.ps1 -DryRun         # say what would be written, touch nothing
+```
+
+The default target is `%LOCALAPPDATA%\Strata\components`; `-ComponentsDir` overrides it. Afterwards
+`strata components engines` lists `0.1.70 sycl` and `inkling2 → 0.1.70 sycl`.
+
+The bundle cannot be installed with `strata components install-file`: that command wants a manifest at the
+archive root and installs exactly one component. The flat
+`strata-engine-0.1.70-windows-x86_64-sycl.zip` on the same release page is the one that command takes.
+
+About 225 MiB of the bundle is the same SYCL runtime shipped twice. That is deliberate: the client puts
+only the component's own folder on the library path (`engine_component.package_lib_dirs` accepts that
+folder and `BUILD.json` `lib_dirs` that do not climb out with `..`), so two components cannot share one set
+of DLLs. A shape engine that borrows the Strata engine's DLLs exits with `0xC0000135` and no message.
+
 ## The port, in five groups
 
 Every change below is marked `STRATA_WINDOWS_PATCH` in the source, so `git grep STRATA_WINDOWS_PATCH`
@@ -74,6 +130,7 @@ lists the whole port with its reasoning inline.
 | `NOMINMAX`, `WIN32_LEAN_AND_MEAN`, `_CRT_SECURE_NO_WARNINGS` | `windows.h` min/max macros break `std::numeric_limits<>::min()` |
 | `/fp:precise`, `/Qmkl=sequential` when the frontend is MSVC | clang-cl spellings of `-fp-model=precise` and `-qmkl=sequential` |
 | `IntelLLVM` added to the `Clang` checks in `quant.cmake` | the AVX-512 objects need `/clang:-mavx512vnni`; icx reports as `IntelLLVM`, not `Clang` |
+| the same check in `engine/src/inkling2/CMakeLists.txt` | same cause, for the Inkling engine's AVX-512 objects (`sk_codecs_avx512.cpp`, `dot_avx512.cpp`, `act_avx512.cpp`) |
 | `-ffp-contract=off` on `s2_expert_grouped.dp.cpp` | keep multiply and add rounding separate, as the other backends do |
 | `strata-utf8.manifest` linked into `strata.exe` | UTF-8 console output on a non-UTF-8 code page |
 | `std::ldexp` replaced by bit-built powers of two in `quant/internal.hpp` | icx 2026.1 leaves the static initializer as a runtime `ldexpf` call and the link fails with `LNK2019: __imp_ldexpf` |
@@ -147,6 +204,30 @@ Useful switches:
 
 The defaults are `STRATA_PORTABLE=ON`, `STRATA_SYCL_PARITY=OFF`, JIT, four jobs.
 
+### The Inkling engine
+
+`strata-inkling` is a second, separate CMake project (`engine/src/inkling2`), not a target of `engine/`:
+with `STRATA_ENABLE_SYCL=ON` the root project adds `sycl/` and returns, so nothing under `inkling2` is
+configured from there.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-inkling-windows.ps1 -OneApiVersion 2026.2 -Jobs 6
+```
+
+The core arguments it passes:
+
+```
+-S engine/src/inkling2 -G Ninja -DCMAKE_CXX_COMPILER=icx
+-DSTRATA_ENABLE_SYCL=ON -DSTRATA_SYCL_NO_ONEMKL=ON
+-DSTRATA_SYCL_TARGETS=spir64 -DCMAKE_BUILD_TYPE=Release
+```
+
+One source change was needed, and it is part of the port: `engine/src/inkling2/CMakeLists.txt` guarded the
+AVX-512 objects with `STREQUAL "Clang"`, while icx reports `IntelLLVM`. Those files were therefore compiled
+with `/arch:AVX512` alone and failed on *requires target feature avx512vnni*. The port matches
+`Clang|IntelLLVM`, the same correction `quant.cmake` already carries. Inkling links no oneMKL, so its
+package needs neither `mkl_*.dll` nor `tbb12.dll`.
+
 ## Package
 
 ```powershell
@@ -180,9 +261,38 @@ by itself, the Intel one it does not. Without the `--include` those files never 
 An engine component needs `strata.exe`, `strata-device.exe` and `strata-vision.exe` together; the
 client refuses a package missing any of the three.
 
+### The Inkling component
+
+Same tool, one extra flag. `--shape inkling2` writes a shape engine's manifest (`id strata-inkling`,
+`"shape": "inkling2"`), picks `strata-inkling.exe` as the entry point, and drops the `strata-vision`
+requirement, because the Inkling runner reads pictures itself:
+
+```powershell
+# 1. collect the SYCL runtime beside strata-inkling.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-runtime.ps1 `
+    -BuildDir build-inkling-windows
+
+# 2. the notices, into build-inkling-windows
+python tools\packaging\add_notices.py build-inkling-windows `
+    --oneapi "C:\Program Files (x86)\Intel\oneAPI"
+
+# 3. package as the engine of the inkling2 shape
+python tools\packaging\package_engine.py --src build-inkling-windows `
+    --backend sycl --version 0.1.70 --platform windows-x86_64 --arch spir64 `
+    --shape inkling2 --build-id 4560d0379348-inkling `
+    --out out\shapes\inkling2\engine --include "licenses/*" `
+    --search "C:\Program Files (x86)\Intel\oneAPI\2026.2\bin"
+
+# 4. verify
+python tools\packaging\package_engine.py --verify out\shapes\inkling2\engine\0.1.70-windows-x86_64-sycl
+```
+
+`--include "licenses/*"` only reaches files that exist: without step 2 the package carries Microsoft's
+notice and nothing about Intel's runtime.
+
 A built 0.1.70 package is attached to the
-[releases page](https://github.com/vigaice/strata-sycl-windows/releases), so building is only needed to
-change something. It is signed with a local key; see *Known limits*.
+[releases page](https://github.com/vigaice/strata-sycl-windows/releases) as one complete bundle, so
+building is only needed to change something. It is signed with a local key; see *Known limits*.
 
 ### The `strata_control` dependency
 
@@ -206,18 +316,25 @@ One machine, stated so the numbers are not read as a general claim:
 | GPU | Intel Arc B580 (Xe2 / Battlemage), WDDM |
 | OS | Windows 11 |
 | Toolchain | oneAPI 2026.2, MSVC 14.44, Ninja |
-| Model | a Qwen3.8-Flash-Next fine-tune (Swift 1.5), IQ3_S |
+| Model | a Qwen3.8-Flash-Next fine-tune (Swift 1.5), IQ3_S; Inkling-2-Mini SQ-15 |
 
 - **0.1.70**, built and tested on 2026-11-28: `strata-device` lists the B580 with `usm_host` and
   `usm_device` both true in 1.7 s; `strata-vision` encodes the test image in 7–8 s and its output is
   byte-identical to the 0.1.68 build's, so the image path did not move between the two versions;
   `strata.exe` decodes 32 tokens at 24.7 tok/s with 0.724 draft acceptance.
+- **Inkling-2-Mini SQ-15 on the same card**, 2026-11-29: `strata-inkling --selfcheck` passes with
+  `backend=sycl (Intel(R) Arc(TM) B580 Graphics, 11 GiB, SG16)`, the model loads in 5.34 s with 1913 of
+  3072 experts in VRAM (7.07 GiB, 3 slabs) and 1159 served from host USM; prefill 76.2 tok/s, decode
+  16.2 tok/s at one slot. 12 GiB does not hold all the experts, so the planner picks its hybrid mode
+  (8 AVX2 threads on the host side). That is the documented behaviour for a card of this size, not a
+  fault.
 - **0.1.68**, 18 consecutive multi-turn runs: peak RSS 48.9 GB, spread across runs 47 MB, no discarded
   windows and no `did not finish within` timeouts. Decode 17.5–42.4 tok/s, tracking draft acceptance
   (0.232–0.703) rather than any defect. Vision, same image: GPU vs CPU RMS 4.8e-4; 3.4e-2 across two
   different images, a 71× separation.
-- The three executables run with 14 environment variables and a three-entry `PATH`
-  (`component dir;System32;Windows`), i.e. with oneAPI uninstalled. Re-checked on 0.1.70.
+- Both engines run with 14 environment variables and a three-entry `PATH`
+  (`component dir;System32;Windows`), i.e. with oneAPI uninstalled. Re-checked on 0.1.70, for
+  `strata-inkling` too.
 
 ## Moving to a newer upstream
 
@@ -276,7 +393,13 @@ underneath:
   unless it trusts the same key.
 - **Image conversations were not exercised end to end** through the client; the vision program was
   tested on its own.
-- The numbers in *Tested configuration* come from one machine and one model. They are not a benchmark.
+- **Inkling was tested on one card only**, the B580. Its Intel Arc "FAST" set is switched off on
+  Battlemage upstream (`intel_gpu_bmg_g21/g31` is forced to the EXACT set, after the FAST set lost the
+  device on an Arc Pro B70), so the B580 runs the exact set: nothing is missing from the results, but
+  five optional speedups are not used.
+- **The Inkling drafter is off by default.** `dflash2.safetensors` ships with the model, and the engine
+  loads it only when the run is started with `--draft dflash2`.
+- The numbers in *Tested configuration* come from one machine and two models. They are not a benchmark.
 
 ## License
 
