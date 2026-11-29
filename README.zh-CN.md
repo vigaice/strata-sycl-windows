@@ -94,7 +94,17 @@ pwsh -File .\install.ps1 -DryRun         # 只报告，不写磁盘
 ```
 
 默认目标是 `%LOCALAPPDATA%\Strata\components`，用 `-ComponentsDir` 可改。装完 `strata components engines`
-会列出 `0.1.70 sycl` 与 `inkling2 → 0.1.70 sycl`。
+会列出两个引擎：
+
+```
+Engines on this computer (729 MB in total)
+
+Qwen and other models
+  0.1.70         489 MB  sycl          in use, newest
+
+inkling2
+  0.1.70         240 MB  sycl          in use, newest
+```
 
 本包不能用 `strata components install-file` 安装：那条命令要求压缩包根目录就是清单，且一次只装一个组件。
 需要命令行安装时，用同一发布页上的扁平包 `strata-engine-0.1.70-windows-x86_64-sycl.zip`。

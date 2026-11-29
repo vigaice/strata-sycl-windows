@@ -105,8 +105,18 @@ pwsh -File .\install.ps1 -EngineOnly     # Strata engine only
 pwsh -File .\install.ps1 -DryRun         # say what would be written, touch nothing
 ```
 
-The default target is `%LOCALAPPDATA%\Strata\components`; `-ComponentsDir` overrides it. Afterwards
-`strata components engines` lists `0.1.70 sycl` and `inkling2 → 0.1.70 sycl`.
+The default target is `%LOCALAPPDATA%\Strata\components`; `-ComponentsDir` overrides it. `strata components
+engines` then shows both:
+
+```
+Engines on this computer (729 MB in total)
+
+Qwen and other models
+  0.1.70         489 MB  sycl          in use, newest
+
+inkling2
+  0.1.70         240 MB  sycl          in use, newest
+```
 
 The bundle cannot be installed with `strata components install-file`: that command wants a manifest at the
 archive root and installs exactly one component. The flat
