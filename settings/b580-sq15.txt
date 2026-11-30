@@ -1,0 +1,4 @@
+# Inkling-2-Mini SQ-15 on an Intel Arc B580 (12 GB), Strata 0.1.70 / SYCL.
+# Replace the matching values in %LOCALAPPDATA%\Strata\install\strata-inkling-2-mini-sq-15.json,
+# or append after --native and --vision on the command line.
+--max-context 65536 --vram-experts-gb 5.20 --ram-experts-gb 6.99 --draft off

@@ -50,6 +50,8 @@ GitHub writes when a repository is created; the import replaces the LICENSE temp
 | `tools/packaging/` | the packaging tools that build an engine component from the binaries |
 | `scripts/` | Windows helper scripts: both builds, runtime DLL collection, oneAPI install |
 | `patches/terminal-vision-crt-sse41.patch` | the two `CMakeLists.txt` edits the vision tool needs; that tool lives in `terminal/`, which this branch does not carry |
+| `patches/control/` | the client-side patches that make Control 0.1.70 start a locally built Inkling engine |
+| `settings/` | launch settings measured on real hardware, starting with the B580 |
 
 ### What is deliberately not here
 
@@ -126,6 +128,33 @@ About 225 MiB of the bundle is the same SYCL runtime shipped twice. That is deli
 only the component's own folder on the library path (`engine_component.package_lib_dirs` accepts that
 folder and `BUILD.json` `lib_dirs` that do not climb out with `..`), so two components cannot share one set
 of DLLs. A shape engine that borrows the Strata engine's DLLs exits with `0xC0000135` and no message.
+
+### Making the client start it
+
+Installing the component is not enough. Control 0.1.70 assumes that a native Windows package never ships
+an Inkling engine, and refuses the model with
+
+```
+This model family has no engine in the native Windows Intel package.
+```
+
+even when `strata-inkling.exe` sits in `components\shapes\inkling2\engine\0.1.70-windows-x86_64-sycl\`.
+Six further mismatches surface once it does start: the model folder resolves to `<install>\models` instead
+of the data folder, the vision file is looked up under its 0.2.22 name, and the installer's CUDA-shaped
+memory plan is passed to a backend that cannot honour it.
+
+`patches/control/apply-inkling-patches.py` fixes all of it in the client's Python tree — thirteen edits
+across five files, each marked `STRATA_WINDOWS_PATCH`. Run it with the client closed, then start the
+client:
+
+```powershell
+python patches\control\apply-inkling-patches.py --dry-run   # what it would change
+python patches\control\apply-inkling-patches.py             # apply
+```
+
+A Control update replaces the whole directory and the patches with it, so re-run it afterwards. The
+mechanism, the per-edit table and the limits are in
+[`patches/control/README.md`](patches/control/README.md).
 
 ## The port, in five groups
 
@@ -346,6 +375,30 @@ One machine, stated so the numbers are not read as a general claim:
   (`component dir;System32;Windows`), i.e. with oneAPI uninstalled. Re-checked on 0.1.70, for
   `strata-inkling` too.
 
+## Settings that work on a B580
+
+The installer's plan for a 12 GiB card is `--max-context 131072 --vram-experts-gb 6.68`, and it does not
+start: on SYCL a slot's K/V cache must sit in VRAM whole, 128K needs 5.5 GiB of it, and 6.68 GiB of experts
+leaves 3.0 GiB. The plan that works, measured on a B580 with SQ-15:
+
+```
+--max-context 65536 --vram-experts-gb 5.20 --ram-experts-gb 6.99 --draft off
+```
+
+1416 of 3072 experts in VRAM, 1656 on 8 AVX2 host threads, K/V 2.16 GiB, `DevAlloc` 9.86 GiB of the
+11.6 GiB reported. Throughput:
+
+| VRAM experts | Prefill, 1471 tokens | Decode, two-point fit |
+| --- | --- | --- |
+| 5.90 GiB (instock plan, at 64K) | 76 tok/s | 12.7 tok/s |
+| **5.20 GiB** | **115.9 tok/s** | **13.7 tok/s** |
+| 4.60 GiB | 114 tok/s | 13.2 tok/s |
+
+Moving experts *off* the card helps here: during prefill the host pool runs beside the GPU instead of
+behind it, and 5.20 GiB is the point where that stops paying. Details, the failed 128K attempts, why the
+DFlash2 drafter is left off (decode +48%, prefill -55% and unstable) and how to scale the split to another
+card are in [`settings/b580-sq15.md`](settings/b580-sq15.md).
+
 ## Moving to a newer upstream
 
 This branch starts from a snapshot, not from upstream's history, so `git subtree pull` and
@@ -407,8 +460,13 @@ underneath:
   Battlemage upstream (`intel_gpu_bmg_g21/g31` is forced to the EXACT set, after the FAST set lost the
   device on an Arc Pro B70), so the B580 runs the exact set: nothing is missing from the results, but
   five optional speedups are not used.
-- **The Inkling drafter is off by default.** `dflash2.safetensors` ships with the model, and the engine
-  loads it only when the run is started with `--draft dflash2`.
+- **The Inkling drafter is off by default, deliberately.** `dflash2.safetensors` ships with the model.
+  SYCL builds load it only for `--draft on` (`--draft dspark` looks for `mtp.safetensors`, which the
+  SQ-15 download does not contain, and silently leaves drafting off). With it on, decode rises from 13.7
+  to 20.3 tok/s but prefill falls from 116 to 27–53 tok/s, so the shipped settings keep it off; see
+  [`settings/b580-sq15.md`](settings/b580-sq15.md).
+- **The client needs `patches/control`** before it will start a locally built Inkling engine. Without it
+  the model page answers "no engine in the native Windows Intel package". Re-apply after a Control update.
 - The numbers in *Tested configuration* come from one machine and two models. They are not a benchmark.
 
 ## License

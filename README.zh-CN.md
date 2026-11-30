@@ -43,6 +43,8 @@ clang-cl、动态 CRT、没有 `sysfs`），上游有两处对驱动的假设在
 | `tools/packaging/` | 从二进制产物组装引擎组件的打包工具 |
 | `scripts/` | Windows 辅助脚本：两套构建、运行时 DLL 收集、oneAPI 安装 |
 | `patches/terminal-vision-crt-sse41.patch` | 影像工具所需的两处 `CMakeLists.txt` 改动。该工具位于 `terminal/`，本分支未收录 |
+| `patches/control/` | 让 Control 0.1.70 启动本机自建 Inkling 引擎的客户端补丁 |
+| `settings/` | 在真机上量过的启动参数，目前有 B580 一份 |
 
 ### 刻意未收录的部分
 
@@ -112,6 +114,29 @@ inkling2
 包内约 225 MiB 是同一份 SYCL 运行的重复。这是有意的：客户端只把组件自己的目录放进库搜索路径
 （`engine_component.package_lib_dirs` 只认本目录与 `BUILD.json` 里不含 `..` 的 `lib_dirs`），两个组件
 无法共用一份 DLL。借用 Strata 引擎 DLL 的 shape 引擎会以 `0xC0000135` 退出，且没有任何提示。
+
+### 还要让客户端肯启动它
+
+只装组件不够。Control 0.1.70 认定 Windows 原生包永远不会带 Inkling 引擎，即使
+`strata-inkling.exe` 就在 `components\shapes\inkling2\engine\0.1.70-windows-x86_64-sycl\` 里，也会回一句
+
+```
+This model family has no engine in the native Windows Intel package.
+```
+
+启动之后还有六处不匹配：模型目录会算成 `<install>\models` 而不是数据目录，视觉文件按 0.2.22 的旧名去
+网络找，安装器按 CUDA 口径排的显存方案被原样交给不支持主机 K/V 的后端。
+
+`patches/control/apply-inkling-patches.py` 在客户端的 Python 树里把这些问题一次改完：五个文件、十三处
+改动，每处都带 `STRATA_WINDOWS_PATCH` 标记。关掉客户端后运行：
+
+```powershell
+python patches\control\apply-inkling-patches.py --dry-run   # 只报告会改什么
+python patches\control\apply-inkling-patches.py             # 实际应用
+```
+
+Control 升级会整体替换该目录、补丁随之丢失，升级后需重跑。机理、逐条改动表与限制见
+[`patches/control/README.md`](patches/control/README.md)。
 
 ## 移植改动，分五组
 
@@ -314,6 +339,32 @@ $env:PYTHONPATH = "C:\path\to\upstream\Strata\terminal"
 - 两个引擎都在 14 个环境变量、三项目录的 `PATH`（`组件目录;System32;Windows`）下可运行，即 oneAPI
   已卸载的状态。0.1.70 复测过，`strata-inkling` 同样通过。
 
+## B580 上该怎么设参数
+
+安装器给 12 GiB 卡的方案是 `--max-context 131072 --vram-experts-gb 6.68`，但它起不来：SYCL 上单个 slot
+的 K/V 缓存必须整块驻留显存，128K 要 5.5 GiB，而 6.68 GiB 的专家占完后只剩 3.0 GiB。实测能跑、且最快的
+组合是：
+
+```
+--max-context 65536 --vram-experts-gb 5.20 --ram-experts-gb 6.99 --draft off
+```
+
+3072 个专家里 1416 个进显存（5.20 GiB，2 个 slab），1656 个由主机 8 个 AVX2 线程算；K/V 2.16 GiB，
+`DevAlloc` 9.86 GiB（驱动上报 11.6 GiB）。吞吐：
+
+| 显存专家 | 预填充（1471 token） | 解码（两点拟合） |
+| --- | --- | --- |
+| 5.90 GiB（原方案，64K） | 76 tok/s | 12.7 tok/s |
+| **5.20 GiB** | **115.9 tok/s** | **13.7 tok/s** |
+| 4.60 GiB | 114 tok/s | 13.2 tok/s |
+
+把专家往主机侧挪反而更快：预填充时主机池与 GPU 并行，而不是排在它后面；5.20 GiB 是拐点，再降不再有
+收益。（上表与「实测配置」里 76.2 / 16.2 的口径不同：后者是 `--selfcheck` 的 128 prompt / 32 gen，
+前者是 1471 token 的真实请求与两点拟合。）
+
+128K 为什么不行、草稿器为什么关掉（解码 +48%，预填充 −55% 且三次测量在 27～53 之间跳）、换一张卡怎么按
+显存改这个拆分，见 [`settings/b580-sq15.md`](settings/b580-sq15.md)。
+
 ## 跟进上游新版本
 
 本分支从快照起步，不带上游历史，因此 `git subtree pull` 与 `git merge` 都没有共同祖先可用，会把整个引擎
@@ -365,8 +416,12 @@ git add -A && git commit -m "Replay the Windows SYCL port onto <new-sha>"
 - **Inkling 只在一张卡上验过**，即 B580。它的 Intel Arc「FAST」集在上游被对 Battlemage 强制关闭
   （`intel_gpu_bmg_g21/g31` 一律转 EXACT 集，起因是 FAST 在 Arc Pro B70 上丢了设备），所以 B580 跑的是
   EXACT 集：结果不缺东西，只是那 5 项可选加速没被用上。
-- **Inkling 的草稿器默认不启用。** `dflash2.safetensors` 随模型一起放，引擎只在启动参数给
-  `--draft dflash2` 时才加载。
+- **Inkling 的草稿器默认不启用，是有意的。** `dflash2.safetensors` 随模型一起放。SYCL 构建只认
+  `--draft on`（`--draft dspark` 找的是 `mtp.safetensors`，SQ-15 的下载里没有这个文件，只会静默地保持
+  关闭）。开了之后解码从 13.7 升到 20.3 tok/s，但预填充从 116 掉到 27～53 tok/s，所以交付参数保持关闭，
+  详见 [`settings/b580-sq15.md`](settings/b580-sq15.md)。
+- **客户端要先打 `patches/control`** 才会启动本机自建的 Inkling 引擎；不打时模型页只回一句「原生包没有
+  这个家族的引擎」。Control 升级后需重跑。
 - 「实测配置」中的数字来自一台机器、两个模型，不构成基准测试。
 
 ## 许可
