@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include "strata/sycl_queue.hpp"
+#include "strata/core/geometry.hpp"
 
 namespace strata {
 // STRATA_SYCL_A770_FAST=1 (opt-in, experimental, PR #1710): the A770 router and 64-bit paired payload transfers.
@@ -157,14 +158,7 @@ inline uint32_t spin_bound_for(long env_override, const std::string& driver, boo
     return STRATA_SYCL_SPIN_MAX;
 #else
     if (driver == "xe") return host_waits ? 1000000u : 20000u;
-    // STRATA_WINDOWS_PATCH: the no-sysfs branch (Windows, OpenCL) has the same two situations the xe branch
-    // separates: a stage that waits for the host (CPU-served experts) and one that does not. It used to look
-    // only at `long_drafts`, so a --spec run WITH the MTP layer kept the short 20,000-read bound while the
-    // host served experts - and then threw the window away whenever the CPU pool stalled: "the CPU took
-    // 30 ms, longer than the GPU's wait of 20000 reads; the window was discarded" at window 44 on a B580
-    // (2026-11-25). Same bound as xe when the host is in the loop; the pause is a few hundred microseconds
-    // in the common case, so this costs nothing when it is.
-    if (driver.empty() && battlemage) return (host_waits || long_drafts) ? 2000000u : 20000u;
+    if (driver.empty() && battlemage) return (host_waits || long_drafts) ? 2000000u : 20000u;  // STRATA_WINDOWS_PATCH
     return 2000000u;
 #endif
 }
@@ -175,7 +169,8 @@ inline uint32_t spin_max(const sycl::queue& q) {
     std::lock_guard<std::mutex> lk(mu);
     const char* e = std::getenv("STRATA_SPIN_MAX");
     const std::string drv = intel_gpu_driver();
-    const uint32_t v = spin_bound_for(e ? std::atol(e) : 0, drv, drv.empty() && intel_gpu_gen(d) == IntelGpuGen::Battlemage,
+    const long def_ov = (drv.empty() && strata::core::kCompiledGeometry.n_embd != 2560) ? 500000L : 0L;
+    const uint32_t v = spin_bound_for(e ? std::atol(e) : def_ov, drv, drv.empty() && intel_gpu_gen(d) == IntelGpuGen::Battlemage,
                                       spin_host_waits_flag().load(), spin_long_drafts_flag().load());
     auto it = cache.find(d);
     if (it == cache.end() || it->second != v) {

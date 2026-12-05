@@ -326,9 +326,8 @@ namespace {
 bool sliced_pin_limit(uint64_t& limit, std::string& why) {
     constexpr uint64_t GiB = 1ull << 30;
     char buf[256];
-    // STRATA_WINDOWS_PATCH: SYCL has no CUDA runtime or portable DXGI adapter LUID query.
-    // Use the same RAM/2 fallback the CUDA build uses when the budget query fails.
-    const std::string err = "SYCL adapter LUID unavailable";
+    // SYCL port: there is no cudaHostRegister and no CUDA device properties; pinning is a no-op here, so only the RAM rule applies
+    std::string err = "no GPU shared-memory budget on this backend";
     const uint64_t ram = strata::platform::total_physical_memory();
     if (ram == 0) return false;
     limit = ram / 2 > 8 * GiB ? ram / 2 - 8 * GiB : 0;

@@ -51,7 +51,10 @@ param(
     # 组件版本目录名（2026.1 / 2026.2 等）。指定后锁定该版本，不受 latest 链接影响。
     [string]$OneApiVersion = "",
     # 构建输出目录名（相对仓库根）。换编译器版本时用新目录，避免 CMake 缓存记录旧编译器。
-    [string]$BuildDir = "build-sycl-windows"
+    [string]$BuildDir = "build-sycl-windows",
+    # 几何（模型形状），对应 -DSTRATA_GEOMETRY：留空为 flash_next（默认主引擎）；
+    # q4_lite 为 Qwen4-35B-A3B 专用形状，产物打包成独立组件 strata-q4-lite。
+    [string]$Geometry = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -229,6 +232,14 @@ $cmakeArgs = @(
     "-DSTRATA_ZE_LOADER=$zeLib",
     "-DSTRATA_SYCL_AOT=$Aot"
 )
+# 形状引擎：指定几何后传给 cmake/strata_geometry.cmake（会打开 STRATA_KV_FP8，
+# q4_lite 还额外打开 STRATA_WITH_LOOP 编入 looped-core 适配器）
+if ($Geometry -and $Geometry -ne "flash_next") {
+    $cmakeArgs += "-DSTRATA_GEOMETRY=$Geometry"
+    Write-Host "几何：$Geometry（形状引擎，产物为独立组件包）"
+} else {
+    Write-Host "几何：flash_next（默认主引擎）"
+}
 & $cmakeExe @cmakeArgs
 if ($LASTEXITCODE -ne 0) { throw "CMake 配置失败（退出码 $LASTEXITCODE）。" }
 
@@ -236,9 +247,10 @@ if ($LASTEXITCODE -ne 0) { throw "CMake 配置失败（退出码 $LASTEXITCODE�
 # 编译
 # ---------------------------------------------------------------------------
 Write-Host ""
-Write-Host "[2/2] 编译 strata（Jobs=$Jobs）..."
-# 官方最新版只有 strata 目标；strata-device 是 fork 独有，不构建。
-& $cmakeExe --build $buildDir --target strata --parallel $Jobs
+Write-Host "[2/2] 编译 strata 与 strata-device（Jobs=$Jobs）..."
+# 0.1.73 重放：strata-device 目标已由 STRATA_WINDOWS_PATCH 加入 SYCL 工程，
+# 客户端 valid_package() 要求包内三个 exe 齐全，这里一并构建。
+& $cmakeExe --build $buildDir --target strata strata-device --parallel $Jobs
 if ($LASTEXITCODE -ne 0) { throw "编译失败（退出码 $LASTEXITCODE）。" }
 
 Write-Host ""

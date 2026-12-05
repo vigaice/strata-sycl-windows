@@ -1,32 +1,26 @@
-// src/core/device_info_main.cpp - `strata-device` for the Windows SYCL component: the card list setup reads, as JSON.
+// strata-device —— Windows SYCL 组件自带的显卡枚举程序。
 //
-// The CUDA and HIP builds have src/core/device_main.cpp, which prints the plan and the arena for a human.  The
-// Windows Intel component has no engine-side plan to print before a model is loaded, and its setup asks a different
-// question: which Intel adapter is behind each display adapter, so the selected card can be matched to the ordinal
-// ONEAPI_DEVICE_SELECTOR wants.  setup_windows.py (devices()) reads this program's stdout as
+// CUDA/HIP 构建里有 device_main.cpp 打印人和模型用的计划；Windows 上的 Intel 组件没有这一步，
+// 客户端 setup_windows.py::devices() 直接读本程序的标准输出，格式是：
+//   {"devices":[{"index":0,"name":"...","memory_bytes":N,"integrated":false,
+//                "vendor_id":32902,"device_id":57867,"pci_address":"0000:03:00.0",
+//                "uuid":"...","usm_host":true,"usm_device":true,"alchemist":false}]}
+// 缺键、显存不是正整数、USM 为 false 都会被安装流程拒绝，所以字段和顺序保持固定。
 //
-//   {"devices": [{"index": 0, "name": "...", "memory_bytes": N, "integrated": false, "vendor_id": 32902,
-//                 "device_id": 57867, "pci_address": "0000:03:00.0", "uuid": "<32 hex>",
-//                 "usm_host": true, "usm_device": true, "alchemist": false}]}
-//
-// and fails the install when memory_bytes is not a positive int, or usm_host / usm_device is false: both are what
-// the expert pools need.  Keep the keys and their order as they are - a missing key reads as "the engine cannot
-// describe this card".
-//
-// `--list-devices` prints the same table one line per card for a human; `--selftest` allocates host and device USM
-// and drops it again, which is the check setup runs after installing a package.
+// --list-devices  每行一张卡，序号与 ONEAPI_DEVICE_SELECTOR 一致；
+// --selftest      在首卡上分配 host/device USM，来回拷贝一个整数，验证运行库可用。
 #include <sycl/sycl.hpp>
 
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
 
-// JSON string escaping: the device name is driver text ("Intel(R) Arc(TM) B580 Graphics"), and a driver that prints
-// a quote or a backslash must not break the document setup parses.
+// 显卡名称是驱动文本，可能带引号或反斜杠，输出 JSON 时必须转义。
 std::string json_string(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 2);
@@ -39,9 +33,9 @@ std::string json_string(const std::string& s) {
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
             default:
-                if ((unsigned char) c < 0x20) {
+                if (static_cast<unsigned char>(c) < 0x20) {
                     char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned) (unsigned char) c);
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(static_cast<unsigned char>(c)));
                     out += buf;
                 } else {
                     out.push_back(c);
@@ -66,14 +60,13 @@ struct Card {
     bool alchemist = false;
 };
 
-// DG2 / Alchemist's PCI ids (0x5690-0x56C1 on the desktop cards, 0x4F80-0x4F9F on the mobile ones).  setup.py sets
-// IGC_EnableDPEmulation and OverrideDefaultFP64Settings for these cards, and takes the field only when it is a bool.
-bool is_alchemist(unsigned device_id) {
-    return (device_id >= 0x5690 && device_id <= 0x56C1) || (device_id >= 0x4F80 && device_id <= 0x4F9F);
+// Alchemist（DG2）的 PCI 设备号：桌面 0x5690-0x56C1，移动 0x4F80-0x4F9F。
+// setup.py 只对这一代设置 IGC_EnableDPEmulation 与 OverrideDefaultFP64Settings。
+bool is_alchemist(unsigned id) {
+    return (id >= 0x5690 && id <= 0x56C1) || (id >= 0x4F80 && id <= 0x4F9F);
 }
 
-// Each field is asked for on its own: the extensions below are Intel's, and a driver that answers for the card but
-// not for one key should still produce a card setup can read (the missing key then reads as its own default).
+// 逐项查询：某个 Intel 扩展键取不到时，其他字段仍要能组成一份可读的显卡表。
 template <typename Fn>
 auto ask(Fn fn) noexcept -> decltype(fn()) {
     try {
@@ -87,59 +80,50 @@ Card describe(const sycl::device& d, unsigned index) {
     Card c;
     c.index = index;
     c.name = ask([&] { return d.get_info<sycl::info::device::name>(); });
-    c.memory_bytes = ask([&] { return (std::uint64_t) d.get_info<sycl::info::device::global_mem_size>(); });
-    c.integrated = ask([&] { return (bool) d.get_info<sycl::info::device::host_unified_memory>(); });
-    c.usm_host = ask([&] { return (bool) d.get_info<sycl::info::device::usm_host_allocations>(); });
-    c.usm_device = ask([&] { return (bool) d.get_info<sycl::info::device::usm_device_allocations>(); });
-    c.vendor_id = ask([&] { return (unsigned) d.get_info<sycl::info::device::vendor_id>(); });
+    c.memory_bytes = ask([&] { return static_cast<std::uint64_t>(d.get_info<sycl::info::device::global_mem_size>()); });
+    c.integrated = ask([&] { return static_cast<bool>(d.get_info<sycl::info::device::host_unified_memory>()); });
+    c.usm_host = ask([&] { return static_cast<bool>(d.get_info<sycl::info::device::usm_host_allocations>()); });
+    c.usm_device = ask([&] { return static_cast<bool>(d.get_info<sycl::info::device::usm_device_allocations>()); });
+    c.vendor_id = ask([&] { return static_cast<unsigned>(d.get_info<sycl::info::device::vendor_id>()); });
     namespace iinfo = sycl::ext::intel::info::device;
-    c.device_id = ask([&] { return (unsigned) d.get_info<iinfo::device_id>(); });
+    c.device_id = ask([&] { return static_cast<unsigned>(d.get_info<iinfo::device_id>()); });
     c.alchemist = is_alchemist(c.device_id);
-    // "0000:03:00.0": the runtime already spells it the way setup.py's intel_pci_address() parses, and the way a
-    // user sees it in Device Manager.
     c.pci_address = ask([&] { return d.get_info<iinfo::pci_address>(); });
-    // Intel's UUID is 16 bytes; setup.py's intel_uuid() takes the 32 hex digits, lower case.
     const auto uuid = ask([&] { return d.get_info<iinfo::uuid>(); });
-    static const char* kHex = "0123456789abcdef";
+    static const char* hex = "0123456789abcdef";
     for (const unsigned char b : uuid) {
-        c.uuid.push_back(kHex[b >> 4]);
-        c.uuid.push_back(kHex[b & 0xf]);
+        c.uuid.push_back(hex[b >> 4]);
+        c.uuid.push_back(hex[b & 0xf]);
     }
     return c;
 }
 
-// The card appears twice without a selector on this machine: oneAPI ships ur_adapter_level_zero.dll and
-// ur_adapter_level_zero_v2.dll, each a SYCL platform of its own, and sycl::device::get_devices() unions them - the
-// same B580 listed twice with the same UUID and PCI address.  setup.py's select_device() refuses a card it cannot
-// identify uniquely (len(matches) != 1), so this program reports each card once, numbered the way
-// ONEAPI_DEVICE_SELECTOR numbers them: 0..n-1 inside one platform (measured: level_zero:1 selects nothing here,
-// level_zero:0 selects the card).  Walking the platforms gives both at once - the first platform with a GPU answers,
-// and the second adapter is never asked.
+// 本机同时装了 ur_adapter_level_zero.dll 与 ur_adapter_level_zero_v2.dll，
+// sycl::device::get_devices() 会把同一张 B580 列两次。取第一个有 GPU 的平台，
+// 这样序号也正好是 ONEAPI_DEVICE_SELECTOR=level_zero:N 的 N。
 std::vector<sycl::device> gpu_devices() {
     std::vector<sycl::device> out;
     try {
         for (const sycl::platform& p : sycl::platform::get_platforms()) {
             auto devs = p.get_devices(sycl::info::device_type::gpu);
-            if (devs.empty()) continue;
-            out = std::move(devs);
-            break;
+            if (!devs.empty()) {
+                out = std::move(devs);
+                break;
+            }
         }
     } catch (...) {
         out.clear();
     }
     if (!out.empty()) return out;
-    // No platform answered: the flat list, de-duplicated by the caller.
     try {
         for (const sycl::device& d : sycl::device::get_devices(sycl::info::device_type::gpu)) out.push_back(d);
     } catch (...) {
-        // A host with no Level Zero runtime answers with an exception rather than an empty list: no cards, not a crash.
+        // 没有 Level Zero 运行库时返回空表，不让安装流程崩溃。
     }
     return out;
 }
 
-// The same card reached through two adapters, or through two platforms, is one card: keep the first, renumber so the
-// indexes stay the ONEAPI_DEVICE_SELECTOR ordinals.  A UUID of all zeros (a driver that has none) falls back to the
-// PCI address, then to the name.
+// 按 UUID 去重（UUID 全零时退回 PCI 地址与名称），并重新编号。
 std::vector<Card> unique_cards(std::vector<Card> cards) {
     std::vector<Card> out;
     std::vector<std::string> seen;
@@ -151,7 +135,7 @@ std::vector<Card> unique_cards(std::vector<Card> cards) {
         for (const std::string& s : seen) duplicate = duplicate || s == key;
         if (duplicate) continue;
         seen.push_back(key);
-        c.index = (unsigned) out.size();
+        c.index = static_cast<unsigned>(out.size());
         out.push_back(std::move(c));
     }
     return out;
@@ -160,7 +144,7 @@ std::vector<Card> unique_cards(std::vector<Card> cards) {
 bool selftest() {
     const auto gpus = gpu_devices();
     if (gpus.empty()) {
-        std::fprintf(stderr, "strata-device: no GPU the runtime can open\n");
+        std::fprintf(stderr, "strata-device: 运行库未找到 GPU\n");
         return false;
     }
     try {
@@ -168,8 +152,8 @@ bool selftest() {
         int* host = sycl::malloc_host<int>(1, q);
         int* device = sycl::malloc_device<int>(1, q);
         if (host == nullptr || device == nullptr) {
-            std::fprintf(stderr, "strata-device: USM allocation failed (host %p, device %p)\n", (void*) host,
-                         (void*) device);
+            std::fprintf(stderr, "strata-device: USM 分配失败 (host %p, device %p)\n", static_cast<void*>(host),
+                         static_cast<void*>(device));
             if (host) sycl::free(host, q);
             if (device) sycl::free(device, q);
             return false;
@@ -181,7 +165,7 @@ bool selftest() {
         const bool ok = *host == 42;
         sycl::free(host, q);
         sycl::free(device, q);
-        if (!ok) std::fprintf(stderr, "strata-device: the readback was %d, expected 42\n", *host);
+        if (!ok) std::fprintf(stderr, "strata-device: 回读值 %d，期望 42\n", *host);
         return ok;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-device: %s\n", e.what());
@@ -190,30 +174,30 @@ bool selftest() {
 }
 
 void usage() {
-    std::printf("usage: strata-device [--list-devices] [--selftest] [--help]\n"
-                "  (no argument)   the card list as JSON, the form setup reads\n"
-                "  --list-devices  the same cards, one line each, numbered as ONEAPI_DEVICE_SELECTOR numbers them\n"
-                "  --selftest      allocate USM on the first card, round-trip one int, free it\n");
+    std::printf("用法: strata-device [--list-devices] [--selftest] [--help]\n"
+                "  (无参数)        输出客户端读取的显卡 JSON 表\n"
+                "  --list-devices  每行一张卡，序号与 ONEAPI_DEVICE_SELECTOR 一致\n"
+                "  --selftest      在首卡上分配 USM，往返一个整数后释放\n");
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     bool list = false;
-    bool selftest_flag = false;
+    bool do_selftest = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--list-devices") == 0) list = true;
-        else if (std::strcmp(argv[i], "--selftest") == 0) selftest_flag = true;
+        else if (std::strcmp(argv[i], "--selftest") == 0) do_selftest = true;
         else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             usage();
             return 0;
         } else {
-            std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
+            std::fprintf(stderr, "未知参数: %s\n", argv[i]);
             usage();
             return 2;
         }
     }
-    if (selftest_flag) {
+    if (do_selftest) {
         if (!selftest()) return 1;
         std::printf("strata-device selftest OK\n");
         return 0;
@@ -222,16 +206,17 @@ int main(int argc, char** argv) {
     const auto gpus = gpu_devices();
     std::vector<Card> cards;
     cards.reserve(gpus.size());
-    for (std::size_t i = 0; i < gpus.size(); ++i) cards.push_back(describe(gpus[i], (unsigned) i));
+    for (std::size_t i = 0; i < gpus.size(); ++i) cards.push_back(describe(gpus[i], static_cast<unsigned>(i)));
+    cards = unique_cards(std::move(cards));
 
     if (list) {
-        if (cards.empty()) std::printf("(no GPU device)\n");
+        if (cards.empty()) std::printf("(无 GPU 设备)\n");
         for (const Card& c : cards) {
             std::printf("device %u: %s\n", c.index, c.name.c_str());
             std::printf("  %.3f GiB (%llu B), integrated %s, vendor 0x%04x, device 0x%04x, %s%s\n",
-                        (double) c.memory_bytes / (1024.0 * 1024 * 1024), (unsigned long long) c.memory_bytes,
-                        c.integrated ? "yes" : "no", c.vendor_id, c.device_id, c.pci_address.c_str(),
-                        c.alchemist ? ", alchemist" : "");
+                        static_cast<double>(c.memory_bytes) / (1024.0 * 1024 * 1024),
+                        static_cast<unsigned long long>(c.memory_bytes), c.integrated ? "yes" : "no", c.vendor_id,
+                        c.device_id, c.pci_address.c_str(), c.alchemist ? ", alchemist" : "");
         }
         return 0;
     }
@@ -243,10 +228,10 @@ int main(int argc, char** argv) {
         std::printf("{\"index\":%u,\"name\":%s,\"memory_bytes\":%llu,\"integrated\":%s,\"vendor_id\":%u,"
                     "\"device_id\":%u,\"pci_address\":%s,\"uuid\":%s,\"usm_host\":%s,\"usm_device\":%s,"
                     "\"alchemist\":%s}",
-                    c.index, json_string(c.name).c_str(), (unsigned long long) c.memory_bytes,
-                    c.integrated ? "true" : "false", c.vendor_id, c.device_id,
-                    json_string(c.pci_address).c_str(), json_string(c.uuid).c_str(), c.usm_host ? "true" : "false",
-                    c.usm_device ? "true" : "false", c.alchemist ? "true" : "false");
+                    c.index, json_string(c.name).c_str(), static_cast<unsigned long long>(c.memory_bytes),
+                    c.integrated ? "true" : "false", c.vendor_id, c.device_id, json_string(c.pci_address).c_str(),
+                    json_string(c.uuid).c_str(), c.usm_host ? "true" : "false", c.usm_device ? "true" : "false",
+                    c.alchemist ? "true" : "false");
     }
     std::printf("]}\n");
     std::fflush(stdout);

@@ -13,7 +13,7 @@
 #      系统 System32 的 ze_loader.dll 会通过驱动注册信息找到 DriverStore 中的驱动。
 # ============================================================================
 param(
-    [string]$BuildDir = '',
+    [string]$BuildDir = 'D:\Desktop\strata\Strata\build-sycl-windows',
     # oneAPI 根目录（换版本编译时指向对应根，DLL 才不会混用另一版本）
     [string]$OneApiRoot = "",
     # 组件版本目录名（2026.1 / 2026.2 等）。指定后锁定该版本，不跟随 latest 链接。
@@ -21,7 +21,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not $BuildDir) { $BuildDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'build-sycl-windows' }
 
 $oa = if ($OneApiRoot) { $OneApiRoot } else { "${env:ProgramFiles(x86)}\Intel\oneAPI" }
 if (-not (Test-Path -LiteralPath $oa)) { throw "找不到 oneAPI 安装目录：$oa" }

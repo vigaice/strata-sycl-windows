@@ -21,11 +21,11 @@ endif()
 project(strata_sycl VERSION ${STRATA_SYCL_VERSION} LANGUAGES C CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/strata_symbols.cmake)   # -DSTRATA_KEEP_SYMBOLS=ON: host debug information, same machine code
 set(STRATA_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
-# STRATA_WINDOWS_PATCH: DPC++ rejects /MT with -fsycl; bundle the dynamic CRT.
-if(STRATA_PORTABLE AND MSVC)
+# STRATA_WINDOWS_PATCH: DPC++ 不接受 /MT 与 -fsycl 同用，便携构建链接动态 CRT。
+if(MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
 endif()
-# STRATA_WINDOWS_PATCH: suppress the windows.h min/max macros that break std::numeric_limits<>::min().
+# STRATA_WINDOWS_PATCH: 屏蔽 windows.h 的 min/max 宏，否则破坏 std::numeric_limits<>::min()。
 if(MSVC)
   add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 endif()
@@ -142,7 +142,7 @@ list(APPEND _sycl_flags -fsycl-default-sub-group-size=32)
 # split the first launch in the prompt path (the embedding gather) paid 245 ms for the image it shared (2026-09-30).
 list(APPEND _sycl_link -fsycl-device-code-split=per_kernel)
 list(APPEND _sycl_flags -fsycl-device-code-split=per_kernel)
-# STRATA_WINDOWS_PATCH: /fp:precise is the clang-cl spelling of -fp-model=precise.
+# STRATA_WINDOWS_PATCH: clang-cl 前端用 /fp:precise 拼写 -fp-model=precise。
 set(_fp_precise -fp-model=precise)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM" AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
   set(_fp_precise /fp:precise)
@@ -227,7 +227,7 @@ option(STRATA_Q6K_EXPERTS "Build the Q6_K gate/up grouped expert kernels (UD-Q6_
 if(STRATA_Q6K_EXPERTS)
   add_compile_definitions(STRATA_Q6K_EXPERTS=1)
 endif()
-include(${STRATA_ROOT}/cmake/strata_ggml.cmake)        # -DSTRATA_GGML_DIR, or the vendored third_party/strata-ggml
+include(${STRATA_ROOT}/cmake/strata_ggml.cmake)        # -DSTRATA_ORACLE_GGML_DIR (tests only), or the vendored third_party/strata-ggml
 include(${STRATA_ROOT}/cmake/backends/sycl.cmake)
 include(${STRATA_ROOT}/cmake/backends/quant.cmake)     # strata_quant_layer(): the Strata quant layer
 strata_ggml_resolve("${STRATA_ROOT}")
@@ -240,7 +240,7 @@ if(STRATA_NATIVE_EXPERTS)
     message(STATUS "Strata SYCL: no ggml in this build (own CPU pool, parity tests off)")
   endif()
   strata_resolve(_cpu_native src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
-                             src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx1.cpp   # 0.1.31: the Q4_K/Q5_K/Q5_1/Q8_0 expert rows
+                             src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx1.cpp   # 0.1.31: the Q4_K/Q5_K/Q5_1/Q8_0 expert rows
                              src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp   # 0.1.42: AVX1 (no AVX2) Q2_0 / i-quant rows
                              src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp   # NVFP4 expert rows (native_expert.cpp calls them)
                              src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)   # Gyro trellis CPU rows (native_expert.cpp calls them; the SYCL GPU path does not run these types)
@@ -253,7 +253,7 @@ if(STRATA_NATIVE_EXPERTS)
   set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
     "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
   set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-  set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/kq_avx2.cpp ${STRATA_ROOT}/src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
     "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
   set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
@@ -293,12 +293,15 @@ set(_kernel_files "")
 foreach(k IN LISTS _kernel_cu)
   list(APPEND _kernel_files src/kernels/cuda/${k}.cu)
 endforeach()
+if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: the generic engine sources name the loop adapter entry points
+  list(APPEND _kernel_files src/kernels/loop_adapter_stub.cpp)
+endif()
 strata_resolve(_kernels ${_kernel_files} src/kernels/ngram.cpp src/ngram/ple_reader.cpp src/platform/direct_file.cpp)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_xmx.dp.cpp)   # port-only: the XMX prompt attention
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp)   # port-only: the int8 DPAS (ESIMD) prompt attention
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/weight_permute.dp.cpp)
 add_library(strata_kernels STATIC ${_kernels})
-# STRATA_WINDOWS_PATCH: keep multiply/add rounding separate for grouped experts on clang-cl.
+# STRATA_WINDOWS_PATCH: clang-cl 下分组专家保持乘加分离舍入。
 if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM" AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/s2_expert_grouped.dp.cpp
     PROPERTIES COMPILE_OPTIONS "/clang:-ffp-contract=off")
@@ -325,13 +328,28 @@ add_library(strata_prefill STATIC ${_prefill}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_fused_stub.cpp   # upstream's fused int8 kernels: not built here
             ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/xmx_moe.dp.cpp         # A770 port: grouped XMX expert GEMM
             ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/esimd_moe.dp.cpp)       # 151-b70: fused int8 DPAS expert products (ESIMD, Battlemage)
-# STRATA_WINDOWS_PATCH: /Qmkl=sequential is the clang-cl spelling of -qmkl=sequential.
-set(_mkl_sequential -qmkl=sequential)
-if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM" AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
-  set(_mkl_sequential /Qmkl=sequential)
+# Windows has no oneMKL in the toolchain we build with: the dense prompt GEMM is then the engine's own XMX kernel
+# (src/prefill/xmx_dense_gemm.dp.cpp).  Linux keeps oneMKL unless -DSTRATA_SYCL_NO_ONEMKL=ON; STRATA_DENSE_XMX=1 at run time takes the own
+# kernel in an oneMKL build, for A/B runs.
+if(WIN32)
+  set(_no_mkl_default ON)
+else()
+  set(_no_mkl_default OFF)
 endif()
-target_compile_options(strata_prefill PUBLIC ${_mkl_sequential})
-target_link_options(strata_prefill PUBLIC ${_mkl_sequential})
+option(STRATA_SYCL_NO_ONEMKL "Build without oneMKL (the dense prompt GEMM is the engine's own XMX kernel)" ${_no_mkl_default})
+target_sources(strata_prefill PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/xmx_dense_gemm.dp.cpp)
+if(STRATA_SYCL_NO_ONEMKL)
+  target_compile_definitions(strata_prefill PUBLIC STRATA_SYCL_NO_ONEMKL=1)
+  message(STATUS "Strata SYCL: no oneMKL (own XMX dense GEMM)")
+else()
+  # STRATA_WINDOWS_PATCH: clang-cl 前端用 /Qmkl=sequential。
+  set(_mkl_sequential -qmkl=sequential)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM" AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    set(_mkl_sequential /Qmkl=sequential)
+  endif()
+  target_compile_options(strata_prefill PUBLIC ${_mkl_sequential})
+  target_link_options(strata_prefill PUBLIC ${_mkl_sequential})
+endif()
 target_link_libraries(strata_prefill PUBLIC strata_engine)
 
 # Optional TLA data movement for exact FP32 sparse prompt attention on B70.
@@ -398,19 +416,14 @@ message(STATUS "Strata SYCL: Battlemage TLA routed experts: ${_expert_tla_enable
 
 strata_resolve(_main src/program/generate.cpp)
 add_executable(strata ${_main})
+# STRATA_WINDOWS_PATCH: UTF-8 代码页清单，保证中文路径与输出正常。
 if(MSVC)
   target_sources(strata PRIVATE ${STRATA_ROOT}/cmake/strata-utf8.manifest)
 endif()
-target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec)
-
-# --- strata-device: the card list the Windows setup reads (JSON) ------------------------------------------------------
-# The CUDA and HIP builds' strata-device (engine/src/core/device_main.cpp) prints the memory plan, which exists only
-# once a model is loaded.  The Windows Intel component needs a different answer before anything is loaded: which
-# adapter each ordinal of ONEAPI_DEVICE_SELECTOR names, with the VRAM size and the USM capabilities the expert pools
-# require.  setup_windows.py reads this program's stdout as JSON and refuses a package without it, so it ships beside
-# strata.exe and strata-vision.exe.
+# STRATA_WINDOWS_PATCH: 客户端的 valid_package() 要求包内三个 exe 齐全。
 add_executable(strata-device src/core/device_info_main.cpp)
 target_link_libraries(strata-device PRIVATE strata_includes)
+target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec)
 
 # --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
 if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU_QUANT: it decides whether ggml is configured)

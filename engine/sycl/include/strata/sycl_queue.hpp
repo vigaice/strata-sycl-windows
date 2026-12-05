@@ -190,17 +190,12 @@ inline IntelGpuGen intel_gpu_gen(const sycl::device& d) {
     }
     return IntelGpuGen::Unknown;
 }
-// STRATA_WINDOWS_PATCH: does this GPU fault (and time the job out) when a kernel reads ordinary, pageable
-// host memory?  On Linux the answer comes from the kernel driver: "xe" faults on it, "i915" reads it.
-// Windows has no sysfs, so intel_gpu_driver() is empty there and the xe guard on the PCIe share
-// (generate.cpp, "--pcie-frac") never fired: a B580 (Xe2, WDDM) accepted the default 0.55 share, the GPU
-// read the pageable expert arena and the first verify window hung at layer 0 with the card idle
-// (2026-11-25, 0.1.68).  The silicon is the same Xe2 family the xe driver serves, so Battlemage counts
-// as faulting when no driver name is available.
+// STRATA_WINDOWS_PATCH: Windows 没有 /sys/class/drm，intel_gpu_driver() 恒为空；
+// 此时按设备世代判断该卡是否会因读取 pageable 主机内存而 page-fault。
 inline bool intel_gpu_pageable_host_faults(const sycl::device& d) {
     const std::string& drv = intel_gpu_driver();
     if (drv == "xe") return true;
-    if (!drv.empty()) return false;   // i915: a kernel reads ordinary host memory the way it always did
+    if (!drv.empty()) return false;   // i915: 内核可以读普通主机内存
     return intel_gpu_gen(d) == IntelGpuGen::Battlemage;
 }
 // The Battlemage decode controls of PR #4185 (glorysdj): unset = `bm_default` for a Battlemage device and off for every other
