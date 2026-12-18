@@ -2,12 +2,13 @@
 
 [English](README.md) | **简体中文**
 
-Strata 在 Windows 上针对 Intel GPU 的推理引擎：用 MSVC / clang-cl 工具链构建的 SYCL 后端，按引擎组件格式打包，供桌面客户端加载。0.1.74 发布包含三个组件：默认几何的 `strata.exe`、供 Qwen4 使用的 `q4_lite` 形状 `strata.exe`，以及供 Inkling-2-Mini 使用的 `strata-inkling.exe`。
+Strata 在 Windows 上针对 Intel GPU 的推理引擎：用 MSVC / clang-cl 工具链构建的 SYCL 后端，按引擎组件格式打包，供桌面客户端加载。0.1.83 发布重编了供 Qwen4 使用的 `q4_lite` 组件（`strata.exe`），加入预填充内存与流式拷贝优化；0.1.74 发布里的默认几何引擎与 `strata-inkling.exe` 仍然有效，本次未重编。
 
 > **这是派生分支，不是官方发布。**
 > 本仓库只包含 [Niko1221/Strata](https://github.com/Niko1221/Strata) 在提交
-> `f73230dbdb18`（engine 0.1.74.2 / app 0.2.27）上的引擎子树，以及叠在其上的 Windows 移植。与上游项目
-> 无隶属关系，未获上游认可，也不由上游提供支持。移植引入的问题请提到本仓库，引擎本身的问题请提到上游。
+> `4f07a6b1821d`（engine 0.1.83 / app 0.2.33、Control 0.1.83）上的引擎子树，以及叠在其上的 Windows 移植
+> 和 q4_lite 预填充改动。与上游项目无隶属关系，未获上游认可，也不由上游提供支持。移植引入的问题请提到
+> 本仓库，引擎本身的问题请提到上游。
 
 ## 为什么有这个分支
 
@@ -19,16 +20,19 @@ clang-cl、动态 CRT、没有 `sysfs`），上游有两处对驱动的假设在
 - 带 `--spec` 且存在 MTP 草稿层时，CPU 正在提供专家计算，解码窗口却保持 20000 次读取的主机等待上限；CPU 线程池一停顿，窗口就被丢弃。
 
 这两处均已在本分支修复。其余属于机械性适配：`/MT` 与 `-fsycl` 冲突、Intel 编译器开关的 clang-cl 写法、
-针对 icx 链接 `ldexpf` 失败的静态表绕行，以及 UTF-8 清单。上游 0.1.74 已吸收 POSIX I/O 兼容层、
-`memmem`、`IntelLLVM` 判断和大部分 SSE4.1 处理，重放的移植现为 7 个文件共 11 处修改。
+针对 icx 链接 `ldexpf` 失败的静态表绕行，以及 UTF-8 清单。上游已吸收 POSIX I/O 兼容层、
+`memmem`、`IntelLLVM` 判断和大部分 SSE4.1 处理，重放的移植为 7 个文件共 11 处修改。
+
+除移植外，本分支还包含下文「0.1.83 发布」所述的 q4_lite 预填充内存与自动分块改动
+（`engine/sycl/src/prefill`、`engine/include/strata/prefill`、`engine/sycl/src/program/generate.cpp` 共 3 个文件）。
 
 ## 基线
 
 | | |
 | --- | --- |
 | 上游 | `https://github.com/Niko1221/Strata` |
-| 提交 | `f73230dbdb18` |
-| 上游版本 | Control 0.2.27 / Engine 0.1.74.2 |
+| 提交 | `4f07a6b1821d` |
+| 上游版本 | Control 0.2.33 / Engine 0.1.83 |
 | 工具链 | Intel oneAPI 2026.2、MSVC 14.44、Ninja |
 | 许可证 | MIT（见 `LICENSE`） |
 
@@ -49,47 +53,41 @@ clang-cl、动态 CRT、没有 `sysfs`），上游有两处对驱动的假设在
 桌面客户端（`app/`）、终端（`terminal/`）和文档集（`docs/`）不在本分支内。`tools/packaging/` 会导入
 上游 `terminal/` 中的 `strata_control`，打包时需把该目录加入 `PYTHONPATH`（已安装客户端的 Control 目录也带此包）。
 
-## 0.1.74 发布：三个组件
+## 0.1.83 发布：供 Qwen4 的 q4_lite 引擎
 
-| | Strata 引擎 | q4_lite 形状 | Inkling 引擎 |
-| --- | --- | --- | --- |
-| 组件 id | `strata-engine` | `strata-q4-lite`（`shape: q4_lite`） | `strata-inkling`（`shape: inkling2`） |
-| 入口 | `strata.exe` | `strata.exe` | `strata-inkling.exe` |
-| 附带程序 | `strata-device.exe`、`strata-vision.exe` | `strata-device.exe`、`strata-vision.exe` | 无 |
-| 编译目标 | `bmg-g21` AOT | `bmg-g21` AOT | `spir64` JIT |
-| 清单文件数 | 37 | 36 | 29 |
-| 目录大小 | 526.13 MiB | 535.60 MiB | 232.70 MiB |
-| 签名 | 无 | 无 | 无 |
+| | q4_lite（0.1.83） | 默认引擎与 Inkling（仍为 0.1.74） |
+| --- | --- | --- |
+| 组件 id | `strata-q4-lite`（`shape: q4_lite`） | `strata-engine`、`strata-inkling` |
+| 入口 | `strata.exe` | `strata.exe`、`strata-inkling.exe` |
+| 附带程序 | `strata-device.exe`、`strata-vision.exe` | 见 0.1.74 发布 |
+| 编译目标 | `bmg-g21` AOT | `bmg-g21` AOT / `spir64` JIT |
+| 清单文件数 | 37 | 37 / 29 |
+| 目录大小 | 566.91 MiB | 526.13 / 232.70 MiB |
+| 签名 | 无 | 无 |
+| 压缩包 | `strata-q4-lite-0.1.83-windows-x86_64-sycl.zip`（191.8 MB） | `*-0.1.74-*` 资产 |
 
-三份清单**均未签名**。本机生成的签名密钥只对信任它的机器有效；客户端遇到不认识的密钥会拒绝加载
-（`the signature was made by a key this PC does not trust`）。未签名组件无需信任步骤即可加载。除非能控制
-所有相关机器，否则不要添加本机密钥。
+把 zip 解压到 `%LOCALAPPDATA%\Strata\components` 即可（包内已含
+`components\shapes\q4_lite\engine\0.1.83-windows-x86_64-sycl\` 路径）。清单未签名，未签名组件无需
+信任步骤即可加载。`q4_lite` 是构建时通过 `-Geometry q4_lite` 选择的几何，启用 `STRATA_KV_FP8` 与
+`STRATA_WITH_LOOP`，是 Qwen4 所需的引擎，与默认引擎并存，不相互替换。
 
-`q4_lite` 是构建时通过 `-Geometry q4_lite` 选择的几何，会启用 `STRATA_KV_FP8` 与 `STRATA_WITH_LOOP`。
-它是 Qwen4 所需的引擎，与默认引擎并存，不相互替换。
+### 0.1.83 源码改动
 
-### 目录结构
+Windows 移植之上改了 3 个文件（`engine/sycl/src/prefill/prefill.cpp`、
+`engine/include/strata/prefill/prefill.hpp`、`engine/sycl/src/program/generate.cpp`，+119/-38）：
 
-```
-strata-0.1.74-windows-x86_64-sycl-complete\
-├─ install.ps1
-├─ README.md
-├─ NOTICE
-└─ components\
-   ├─ engine\0.1.74-windows-x86_64-sycl\                       strata-engine
-   ├─ shapes\q4_lite\engine\0.1.74-windows-x86_64-sycl\        strata-q4-lite
-   └─ shapes\inkling2\engine\0.1.74-windows-x86_64-sycl\       strata-inkling
-```
+- **领入缓冲复用**：`m.emb` 与 `m.gated` 放到 attention/MoE 共享 region 的起始处，不再借缓存槽位；
+  每块省 `T*(D+N)*4` 字节，即每 token 40 KiB，19K 块约省 200 个缓存槽。
+- **PLE 复用**：`m.ple_emb` 行与 PLE block scratch 共用同一 region（行在前），再省 `T*N*4` 字节
+  （每 token 8 KiB）。
+- **自动分块扫描**：`Prefill::ring_floor_slots(chunk, cap)` 只按 `ring_slots()` 实际占用的环槽位计价
+  （stream-all 关闭时为 STAGE，显式 `STRATA_PREFILL_RING` 时按覆盖值）；`generate.cpp` 的
+  `plan_lend` 与 `pf_parts` 两处扫描都改用它。q4_lite 包在 96 槽 stream-all 环下能选到 20480 token
+  的块，而 0.1.74 只能停在 16384/8 槽。
 
-```powershell
-pwsh -File .\install.ps1                 # 安装三个组件
-pwsh -File .\install.ps1 -EngineOnly     # 只装 Strata 引擎（默认几何 + q4_lite）
-pwsh -File .\install.ps1 -DryRun         # 只报告，不写磁盘
-```
-
-默认目标是 `%LOCALAPPDATA%\Strata\components`，可用 `-ComponentsDir` 覆盖。每个组件都自带一份
-SYCL / oneMKL 运行库：客户端启动时只把该组件自身目录放进库搜索路径，两个组件不能共用一套 DLL。
-形状引擎若借用 Strata 引擎的 DLL，会以 `0xC0000135` 退出且没有任何提示。
+Qwen4 方案推荐环境（见 `settings/qwen4-b580-q6kxl-512k.json`）：
+`STRATA_PREFILL_STREAM_ALL=1`、`STRATA_PREFILL_RING=96`、`STRATA_PREFILL_STREAM_MIN=8192`、
+`STRATA_PREFILL_LEND_PCT=94`、`STRATA_SELECT_XMX=1`，配 `--prefill auto:32768`。
 
 ## Qwen4-35B-A3B 在 Arc B580 上的实测配置
 
@@ -146,6 +144,40 @@ Strata 达到**预填充 6.0–6.6 倍、生成 3.0–3.4 倍**。这些是单�
 + 草稿 3.69 + 未计入 5.24。单会话继续调参已落在 ±3% 噪声内，再提升需要并发批处理或 VNNI /
 更高带宽平台。完整的 A/B 台账见 [`AB-TUNING-qwen4.md`](AB-TUNING-qwen4.md)。
 
+## 0.1.83 与 0.1.74.2 对比：qwen4-35b-q6_k_xl，512K 配置
+
+平台：i7-10700K（8C16T，AVX2）、64 GiB DDR4-2400、Intel Arc B580 11.597 GiB、oneAPI 2026.2、
+`bmg-g21` AOT。模型：Qwen4-35B-A3B UD-Q6_K_XL（`trunk40`）+ engram Q8_0 PLE，int8 KV，
+`--max-context 524288`、`--kv-resident 20480`、`--spec 3 --spec-min-p 0.3`、`--lookup-chain 2`，
+MTP 草稿层取自分片 1 的 `blk.40` 导出目录 `mtp-rt`。
+
+- **基线**：0.1.74.2 原版引擎 + 原配置（`--prefill auto:16384`，无 stream-all/ring/XMX 环境变量）。
+  选中 16384 token 块 / 8 槽环，借 2053 个缓存槽（4.93 GiB），专家缓存 2330 槽。
+- **新引擎**：0.1.83 引擎 + 上述环境变量，`--prefill auto:32768`。选中 20480 token 块 / 96 槽环，
+  借 2176 个缓存槽（5.23 GiB），专家缓存 2332 槽。19281 token 提示单块完成，stream-all 分级拷贝
+  把提示专家搬运与计算重叠；`STRATA_SELECT_XMX=1` 把 QSA select 从 warp 内核（668 ms）切到 XMX
+  路径（358 ms）。
+
+两台引擎各自全新启动服务，同一套用例，每用例单次：
+
+| 用例 | prompt token | 0.1.74.2 预填充 | 0.1.83 预填充 | 预填充变化 | 0.1.74.2 解码 | 0.1.83 解码 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 24k 上下文（`mid24k`） | 19,281 | 1,200.8 tok/s（16.06 s） | **1,568.5 tok/s**（12.29 s） | **+30.6%** | 32.3 | 26.7 |
+| 中等（约 3k） | 2,481 | 544.8 tok/s | **562.2 tok/s** | +3.2% | 43.6 | 40.4 |
+| 短上下文 | 89 | 42.0 tok/s | 38.0 tok/s | -9.5% | 47.4 | 38.7 |
+| 长上下文（约 30k） | 24,081 | 1,333.9 tok/s | **1,437.4 tok/s** | +7.8% | 39.2 | 32.8 |
+| 超大上下文（约 96k 原文）* | 79,697 / 75,601 | 1,388.5 tok/s | **1,537.6 tok/s** | +10.7% | 43.8 | 40.0 |
+
+\* 超大用例紧跟长上下文用例，共享 KV 前缀；0.1.83 配置命中了 20,480 token 前缀（旧配置 16,384），
+因此实际处理的 prompt 为 75,601 token 而降为 79,697，按处理 token 速率对比。解码为单次结果且受草稿
+接受率影响（24k 用例 0.1.83 草稿接受 19/11，0.1.74.2 为 47/31；缓存命中 80.7% vs 82.9%），两台引擎
+解码走同一代码路径。完整调优记录见 [`AB-TUNING-0183.md`](AB-TUNING-0183.md)。
+
+0.1.83 的 19K 提示 GPU 时间线（10.49 s，host staging 9.92 s，`STRATA_PREFILL_TIMING=1`）：gemm gate/up
+1.99 s、gemm down 1.10 s、GDN 2.56 s（recurrence 0.87）、QSA 1.87 s（投影 0.60、select 0.36、
+attention 0.92）、dequant/staging 1.02 s、HC read 0.89 s、combine 0.38 s、host grouping 0.31 s、
+gather 0.14 s、PLE 0.05 s。
+
 ## 构建
 
 要求：Visual Studio 2022（C++ 桌面工作负载）、Windows SDK、Intel oneAPI 2026.2（DPC++ 与 oneMKL）、
@@ -177,7 +209,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-inkling-window
   UD-Q4_K_XL、UD-IQ4_XS 与 UD-IQ3_XXS）。
 - **Inkling 需要 `patches/control`。** 客户端若假定 Windows 原生包不含 Inkling 引擎，就需打补丁；
   Control 升级后要重新打。
-- **本发布只为 `bmg-g21` 编译了 AOT。** 其他 Arc 显卡需另选 AOT 目标或使用 JIT 构建。
+- **0.1.83 的 q4_lite 资产只为 `bmg-g21` 编译了 AOT。** 其他 Arc 显卡需另选 AOT 目标或使用 JIT 构建；上一版 0.1.74 资产保持可用。
 - **图像程序只做了单独验证**，未通过客户端完成端到端图像对话。
 - **数字来自单机单模型**，不是通用基准。
 

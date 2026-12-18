@@ -4,17 +4,20 @@ strata-sycl-windows
 This repository contains a derived work of Strata.
 
 Upstream:  https://github.com/Niko1221/Strata
-Baseline:  f73230dbdb18 (2026-12-05, Control 0.2.27 / Engine 0.1.74.2)
+Baseline:  4f07a6b1821d (2026-12-16, Control 0.2.33 / Engine 0.1.83)
 Copyright: 2026 Niko1221 and the Strata contributors
 
-The engine sources and the packaging tools are upstream's, unmodified except
-for the Windows port marked STRATA_WINDOWS_PATCH.
+The engine sources and the packaging tools are upstream's, with this branch's
+Windows port marked STRATA_WINDOWS_PATCH and the q4_lite prefill memory/auto-chunk
+change described in README.md (engine/sycl/src/prefill/prefill.cpp,
+engine/include/strata/prefill/prefill.hpp, engine/sycl/src/program/generate.cpp).
 
 Port copyright: 2026 vigaice and the strata-sycl-windows contributors.
-The port is released under the same MIT terms as upstream. LICENSE carries both
-copyright notices: upstream's, unchanged, and one line for this branch. The MIT
-template that GitHub writes when a repository is created held only the second,
-so it was replaced; it survives in the first commit, not in the tree.
+The port and the q4_lite prefill change are released under the same MIT terms as
+upstream. LICENSE carries both copyright notices: upstream's, unchanged, and one
+line for this branch. The MIT template that GitHub writes when a repository is
+created held only the second, so it was replaced; it survives in the first commit,
+not in the tree.
 
 This branch is not an official release and is not affiliated with, endorsed by,
 or supported by the upstream project. "Strata" refers to the upstream project.
