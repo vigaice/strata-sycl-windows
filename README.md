@@ -100,7 +100,8 @@ Three files on top of the Windows port (`engine/sycl/src/prefill/prefill.cpp`,
 
 Recommended environment for the Qwen4 profile (see `settings/qwen4-b580-q6kxl-512k.json`):
 `STRATA_PREFILL_STREAM_ALL=1`, `STRATA_PREFILL_RING=96`, `STRATA_PREFILL_STREAM_MIN=8192`,
-`STRATA_PREFILL_LEND_PCT=94`, `STRATA_SELECT_XMX=1`, with `--prefill auto:32768`.
+`STRATA_PREFILL_LEND_PCT=94`, `STRATA_SELECT_XMX=1`, `STRATA_PRIVATE_MTP_Q8_SOA=0`, with
+`--prefill auto:32768`.
 
 ## Qwen4-35B-A3B on Arc B580: measured settings
 
@@ -190,13 +191,32 @@ Fresh service start for each engine, same prompt suite, one run per case:
 \* The huge case follows the long case and shares its prefix in KV. The 0.1.83 profile reused 20,480
 tokens of prefix instead of 16,384, so the reported processed prompt is 75,601 tokens rather than
 79,697; the processed-token rate is the comparable figure. Decode is single-run and sensitive to draft
-acceptance (24k case: draft accepted 19/11 for 0.1.83 vs 47/31 for 0.1.74.2; cache hit 80.7% vs 82.9%),
-not a code-path difference. Full tuning notes: [`AB-TUNING-0183.md`](AB-TUNING-0183.md).
+acceptance (24k case: draft accepted 19/11 for 0.1.83 vs 47/31 for 0.1.74.2; cache hit 80.7% vs 82.9%)
+and was measured with the 0.1.83 default B60 Q8 SoA cache enabled. That new default slows draft
+acceptance on this profile; adding `STRATA_PRIVATE_MTP_Q8_SOA=0` restores short/medium/generation
+decode to 40–48 tok/s and keeps the 19,281-token prefill at 1,602.6 tok/s (mid24k decode 36.7).
+Full tuning notes: [`AB-TUNING-0183.md`](AB-TUNING-0183.md).
 
 0.1.83 19K prompt GPU timeline (10.49 s, host staging 9.92 s, `STRATA_PREFILL_TIMING=1`): gemm gate/up
 1.99 s, gemm down 1.10 s, GDN 2.56 s (recurrence 0.87), QSA 1.87 s (projections 0.60, select 0.36,
 attention 0.92), dequant/staging 1.02 s, HC read 0.89 s, combine 0.38 s, host grouping 0.31 s,
 gather 0.14 s, PLE 0.05 s.
+
+## Decode regression fix: B60 Q8_0 SoA cache
+
+0.1.83 upstream added a Battlemage-only Q8_0 SoA cache (`b60_mtp_q8_cache_requested()` in
+`engine/sycl/include/b60_mtp_q8_cache.hpp`). With `STRATA_PRIVATE_MTP_Q8_SOA` unset it returns true
+for any geometry whose `n_embd != 2560`, so `q4_lite` (N=2048) enables it by default for MTP and
+trunk dense Q8 projections (`B60_DENSE_Q8_CACHE matrices=250 repacked_bytes=1492910080 extra_vram=0`
+at startup). On this profile it lowers draft acceptance (short drafts 144–152 -> 65–98, gen 245 ->
+122) and decode throughput by ~20–30%; the prefill changes above do not touch the decode path.
+
+Add `STRATA_PRIVATE_MTP_Q8_SOA=0` to disable it (already in the recommended environment above and in
+`settings/qwen4-b580-q6kxl-512k.json`): short/medium/generation decode returns to 40–48 tok/s
+(versus 34–40 with it enabled; 0.1.74.2 stock measured 44–55), and the 19,281-token prefill stays
+1,602.6 tok/s (mid24k decode 36.7 vs 26.7). `STRATA_SYCL_DENSE_Q8=0` alone had little effect; the
+SoA path is the cause. Full table: [`AB-TUNING-0183.md`](AB-TUNING-0183.md). The engine binary and
+component zip are unchanged; only the profile config sets the variable.
 
 ## Build
 

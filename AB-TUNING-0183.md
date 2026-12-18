@@ -24,7 +24,7 @@ Intel Arc B580 11.597 GiB（BMG-G21）／Windows 11 19045／oneAPI 2026.2／`bmg
 | 引擎 | `strata 0.1.74.2` q4_lite（`bmg-g21` AOT，129,135,616 B） | `strata 0.1.83` q4_lite（`bmg-g21` AOT，161,843,200 B，sha256 `ef7eeed6…8a50efe6`） |
 | `--prefill` | `auto:16384` | `auto:32768` |
 | 自动分块结果 | 16384 token / 8 槽环 / 借 2053 槽（4.93 GiB） | 20480 token / 96 槽环 / 借 2176 槽（5.23 GiB） |
-| 环境变量 | 原始配置（无 stream-all/ring/XMX） | `STRATA_PREFILL_STREAM_ALL=1`、`STRATA_PREFILL_RING=96`、`STRATA_PREFILL_STREAM_MIN=8192`、`STRATA_PREFILL_LEND_PCT=94`、`STRATA_SELECT_XMX=1` |
+| 环境变量 | 原始配置（无 stream-all/ring/XMX） | `STRATA_PREFILL_STREAM_ALL=1`、`STRATA_PREFILL_RING=96`、`STRATA_PREFILL_STREAM_MIN=8192`、`STRATA_PREFILL_LEND_PCT=94`、`STRATA_SELECT_XMX=1`、`STRATA_PRIVATE_MTP_Q8_SOA=0` |
 | 专家缓存 | 2330 槽 | 2332 槽 |
 
 两者共同：`STRATA_UNBUFFERED_LOAD=1`、`--vram-reserve-mib 512`、`--kv int8`、
@@ -44,7 +44,33 @@ Intel Arc B580 11.597 GiB（BMG-G21）／Windows 11 19045／oneAPI 2026.2／`bmg
 \* `huge` 紧跟 `long` 且共享 KV 前缀：0.1.83 配置复用 20,480 token（0.1.74.2 为 16,384），
 所以实际处理的 prompt 为 75,601 token；表中速率按处理 token 数计算。
 解码为单次结果，受草稿接受率与缓存状态影响（24K 用例草稿接受 0.1.83 19/11、0.1.74.2 47/31；
-缓存命中 80.7% vs 82.9%），两台引擎解码走同一路径；稳定指标是预填充。
+缓存命中 80.7% vs 82.9%）；表中 0.1.83 解码列是在其默认开启 B60 Q8 SoA 缓存的状态下测得，
+该默认拖慢了草稿接受率，修正见下节（`STRATA_PRIVATE_MTP_Q8_SOA=0`），预填充不受影响。
+
+## 解码回归与修正：B60 Q8 SoA 缓存（0.1.83 新默认）
+
+0.1.83 上游新增 Battlemage 专用 Q8_0 SoA 缓存路径（`engine/sycl/include/b60_mtp_q8_cache.hpp` 的
+`b60_mtp_q8_cache_requested()`）：未设置 `STRATA_PRIVATE_MTP_Q8_SOA` 时，`n_embd != 2560` 的几何直接
+返回 true，`q4_lite`（N=2048）即默认启用。它同时作用于 MTP 权重与 trunk dense Q8 投影（启动日志
+`B60_DENSE_Q8_CACHE matrices=250 repacked_bytes=1492910080 extra_vram=0`，0.1.74.2 无此行）。
+实测使 draft 接受率下降、解码吞吐降低；该路径是 0.1.83 上游默认行为，本轮 prefill 改动不涉及解码。
+
+对照测试（同机、每组全新启动服务；`short`×3 + `gen`；`short` 用例为 89 token 提示）：
+
+| 配置 | short1 | short2 | short3 | gen | 草稿（short 一/二/三 / gen） |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 0.1.74.2 原版 + 原配置 | 43.8 | 50.8 | 50.6 | 54.9 | 144/105、152/104、147/102 / 245/181 |
+| 0.1.83 默认 + 原配置（SoA 开） | 34.3 | 38.6 | 39.6 | 38.6 | 94/60、65/38、67/38 / 122/73 |
+| 0.1.83 默认 + 新配置（SoA 开） | 34.1 | 40.3 | 39.2 | 39.9 | 98/60、71/49、68/43 / 125/74 |
+| 0.1.83 + `STRATA_SYCL_DENSE_Q8=0`（仅关 dense Q8，SoA 仍开） | 35.7 | 40.9 | 39.9 | 39.1 | 69/52、62/41、61/37 / 104/68 |
+| 0.1.83 + `STRATA_PRIVATE_MTP_Q8_SOA=0`（原配置） | 36.3 | 44.7 | 45.9 | 48.4 | 176/100、147/101、150/96 / 248/160 |
+| 0.1.83 + `STRATA_PRIVATE_MTP_Q8_SOA=0`（新配置） | 40.5 | 48.1 | 44.8 | 48.1 | 152/103、134/99、146/94 / 239/160 |
+
+- 新配置 + `STRATA_PRIVATE_MTP_Q8_SOA=0` 下 `mid24k`：预填充 **1,602.6 tok/s**、解码 36.7 tok/s
+  （SoA 打开时解码 26.7），预填充收益保持。
+- `STRATA_SYCL_DENSE_Q8=0` 单独关闭效果有限，说明主因是 MTP/dense 的 SoA 路径而非 dense Q8 转换本身。
+- 修正：生产配置与 `settings/qwen4-b580-q6kxl-512k.json` 增加 `STRATA_PRIVATE_MTP_Q8_SOA=0`；
+  引擎二进制与组件 zip 未变动（仅在配置层关闭）。
 
 ## 0.1.83 的 19,281-token 预填充时间线（`STRATA_PREFILL_TIMING=1`）
 

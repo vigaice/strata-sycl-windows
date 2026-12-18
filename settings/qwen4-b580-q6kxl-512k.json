@@ -55,7 +55,8 @@
     "STRATA_PREFILL_RING": "96",
     "STRATA_PREFILL_STREAM_MIN": "8192",
     "STRATA_PREFILL_LEND_PCT": "94",
-    "STRATA_SELECT_XMX": "1"
+    "STRATA_SELECT_XMX": "1",
+    "STRATA_PRIVATE_MTP_Q8_SOA": "0"
   },
   "parallel": 1,
   "vision": {

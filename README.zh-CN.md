@@ -87,7 +87,8 @@ Windows 移植之上改了 3 个文件（`engine/sycl/src/prefill/prefill.cpp`�
 
 Qwen4 方案推荐环境（见 `settings/qwen4-b580-q6kxl-512k.json`）：
 `STRATA_PREFILL_STREAM_ALL=1`、`STRATA_PREFILL_RING=96`、`STRATA_PREFILL_STREAM_MIN=8192`、
-`STRATA_PREFILL_LEND_PCT=94`、`STRATA_SELECT_XMX=1`，配 `--prefill auto:32768`。
+`STRATA_PREFILL_LEND_PCT=94`、`STRATA_SELECT_XMX=1`、`STRATA_PRIVATE_MTP_Q8_SOA=0`，配
+`--prefill auto:32768`。
 
 ## Qwen4-35B-A3B 在 Arc B580 上的实测配置
 
@@ -171,12 +172,28 @@ MTP 草稿层取自分片 1 的 `blk.40` 导出目录 `mtp-rt`。
 \* 超大用例紧跟长上下文用例，共享 KV 前缀；0.1.83 配置命中了 20,480 token 前缀（旧配置 16,384），
 因此实际处理的 prompt 为 75,601 token 而降为 79,697，按处理 token 速率对比。解码为单次结果且受草稿
 接受率影响（24k 用例 0.1.83 草稿接受 19/11，0.1.74.2 为 47/31；缓存命中 80.7% vs 82.9%），两台引擎
-解码走同一代码路径。完整调优记录见 [`AB-TUNING-0183.md`](AB-TUNING-0183.md)。
+解码走同一代码路径，且是在 0.1.83 默认启用 B60 Q8 SoA 缓存的状态下测得；该新默认会降低此配置的
+草稿接受率，加入 `STRATA_PRIVATE_MTP_Q8_SOA=0` 后短/中/生成解码回到 40–48 tok/s，19,281 token
+预填充保持 1,602.6 tok/s（mid24k 解码 36.7）。完整调优记录见 [`AB-TUNING-0183.md`](AB-TUNING-0183.md)。
 
 0.1.83 的 19K 提示 GPU 时间线（10.49 s，host staging 9.92 s，`STRATA_PREFILL_TIMING=1`）：gemm gate/up
 1.99 s、gemm down 1.10 s、GDN 2.56 s（recurrence 0.87）、QSA 1.87 s（投影 0.60、select 0.36、
 attention 0.92）、dequant/staging 1.02 s、HC read 0.89 s、combine 0.38 s、host grouping 0.31 s、
 gather 0.14 s、PLE 0.05 s。
+
+## 解码回归修正：B60 Q8_0 SoA 缓存
+
+0.1.83 上游新增 Battlemage 专用 Q8_0 SoA 缓存（`engine/sycl/include/b60_mtp_q8_cache.hpp` 的
+`b60_mtp_q8_cache_requested()`）。未设置 `STRATA_PRIVATE_MTP_Q8_SOA` 时，`n_embd != 2560` 的几何直接
+返回 true，`q4_lite`（N=2048）默认启用，作用于 MTP 与 trunk dense Q8 投影（启动日志
+`B60_DENSE_Q8_CACHE matrices=250 repacked_bytes=1492910080 extra_vram=0`）。该配置下草稿接受率下降
+（short 草稿 144–152 → 65–98，gen 245 → 122）、解码吞吐低约 20–30%；上面的预填充改动不触碰解码路径。
+
+在环境变量中加 `STRATA_PRIVATE_MTP_Q8_SOA=0` 关闭（已写入上面的推荐环境与
+`settings/qwen4-b580-q6kxl-512k.json`）：短/中/生成解码回到 40–48 tok/s（开启时 34–40；0.1.74.2
+原版为 44–55），19,281 token 预填充保持 1,602.6 tok/s（mid24k 解码 36.7 vs 26.7）。
+`STRATA_SYCL_DENSE_Q8=0` 单独关闭效果有限，主因是 SoA 路径。完整数据见
+[`AB-TUNING-0183.md`](AB-TUNING-0183.md)。引擎二进制与组件 zip 未改动，仅配置层关闭该变量。
 
 ## 构建
 
