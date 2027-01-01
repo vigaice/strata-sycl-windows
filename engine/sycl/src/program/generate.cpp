@@ -7802,7 +7802,9 @@ int main(int argc, char **argv) try {
             auto scan = [&](int64_t floor) -> int64_t {
                 return biggest_chunk(auto_ceiling, [&](int64_t t) -> bool {
                     const int64_t room = room_of(t);
-                    if (room < floor) return false;
+                    // the ring the budget can actually hold at this chunk: STAGE where the stream-all walk is off
+                    // (room_at_a_chunk reports the routed-only staging ring, not the cap the budget would buy)
+                    if (room < strata::prefill::Prefill::ring_floor_slots(t, floor)) return false;
                     strata::prefill::Prefill::set_ring_budget((int) room, 0);
                     // ring_slots() now returns `room` - unless STRATA_PREFILL_RING overrides it, in which case the
                     // chunk has to fit THAT ring, which is the pre-fix rule and the A/B arm
@@ -7812,6 +7814,10 @@ int main(int argc, char **argv) try {
             };
             int64_t c = scan(ring_max);
             if (c == 0 && ring_max < strata::prefill::Prefill::ring_default_slots()) c = scan(kRingMin);
+            if (std::getenv("STRATA_PREFILL_SCAN_DBG") != nullptr)
+                std::fprintf(stderr, "strata serve: chunk scan: old %lld, cap %lld, scan %lld (room %lld), cache %lld slots, lend %lld%%\n",
+                             (long long) small, (long long) ring_max, (long long) c,
+                             (long long) (c > 0 ? room_of(c) : -1), (long long) xcache.slots(), (long long) kAutoLendPct);
             // a prompt that fits 0.1.39's chunk keeps 0.1.39's ring (one chunk: the smaller ring only slowed it)
             if (small >= c) {   // the scan bought nothing: 0.1.39's choice
                 strata::prefill::Prefill::set_ring_budget(0, 0);
@@ -8503,7 +8509,8 @@ int main(int argc, char **argv) try {
                 auto probe = [&](int64_t floor) -> int64_t {
                     return biggest_chunk(auto_ceiling, [&](int64_t t) -> bool {
                         const int64_t room = ring_room(t, only, cap);
-                        if (room < floor) return false;
+                        // STAGE where the stream-all walk is off (see plan_lend's scan)
+                        if (room < strata::prefill::Prefill::ring_floor_slots(t, floor)) return false;
                         strata::prefill::Prefill::set_ring_budget((int) room, 0);
                         // ring_slots() now returns `room` - unless STRATA_PREFILL_RING overrides it, in which
                         // case the chunk has to fit THAT ring, which is the pre-fix rule and the A/B arm

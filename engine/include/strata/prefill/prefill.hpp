@@ -292,6 +292,9 @@ public:
     /// #583: the ring the auto scan keeps full, given the chunk 0.1.39's rule picked: its byte budget where that rule's
     /// chunk was small (< 6144), else 0.1.39's ring (measured: shrinking it for a bigger chunk lost there).
     static int64_t ring_cap_for(int64_t old_chunk);
+    /// The ring slots the auto chunk scan must leave room for at `chunk` when its budget is at most `cap`: `cap` while
+    /// the stream-all walk spends it, STAGE where ring_slots() stays at the routed-only staging ring.
+    static int64_t ring_floor_slots(int64_t chunk, int64_t cap);
 
     /// What the ring actually resolves to for a chunk of `chunk` tokens, after the override, STRATA_PREFILL_RING
     /// and the pinned-share rule - the slot count `init` lays out.  The engine reports it on its INFO line so the

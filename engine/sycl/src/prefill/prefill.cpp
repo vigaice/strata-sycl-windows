@@ -376,6 +376,13 @@ inline int ring_budget_slots() {
     const int cap = ring_cap();
     return (int) (n <= 0 ? 0 : (n > cap ? cap : n));
 }
+// The stream-all walk: copies EVERY non-resident expert of a layer, routed or not. Off by default while the host
+// copies would be the limit (g_nonres_share >= 0.10) - there the routed-only staging ring (STAGE) serves. Factored
+// out of ring_slots() so the auto chunk scan's ring floor reads the same decision (Prefill::ring_floor_slots).
+inline bool stream_all_on() {
+    static const int stream_all_env = [] { const char* e = std::getenv("STRATA_PREFILL_STREAM_ALL"); return e ? (e[0] == '1' ? 1 : 0) : -1; }();
+    return stream_all_env == 1 || (stream_all_env == -1 && g_nonres_share < 0.10);
+}
 inline int ring_slots(size_t T) {
     const char* v = std::getenv("STRATA_PREFILL_RING");
 #if defined(STRATA_USE_HIP)
@@ -404,9 +411,7 @@ inline int ring_slots(size_t T) {
     // It copies EVERY non-resident expert of a layer, routed or not: with a big host tier (the IQ2_XS: a quarter of the
     // experts in the pinned mirror) that is several times the routed ones, and a 2,184-token prompt fell from ~570 to
     // 254 tok/s. So by default only while the VRAM holds more than 90% of the pairs (the Coder, and its lent slots).
-    static const int stream_all_env = [] { const char* e = std::getenv("STRATA_PREFILL_STREAM_ALL"); return e ? (e[0] == '1' ? 1 : 0) : -1; }();
-    const bool stream_all_ok = stream_all_env == 1 || (stream_all_env == -1 && g_nonres_share < 0.10);
-    if (!stream_all_ok) return STAGE;
+    if (!stream_all_on()) return STAGE;
     const int big = r < 16 ? 16 : r > ring_cap() ? ring_cap() : r;
     return (int64_t) T >= stream_all_min() ? big : STAGE;
 }
@@ -2304,6 +2309,35 @@ catch (sycl::exception const &exc) {
 
 // Every device buffer of a chunk of T tokens, from the Alloc `alloc` (after the GEMM scratch and workspace): `init`
 // once, and `relayout` for a request's own chunk.  The order is `bytes_needed`'s.
+//
+// The two lead-in buffers share the attention/MoE region instead of loaning slots of their own:
+//   - m.emb, the chunk's embedding rows, is written at the chunk's start and read once by gr_broadcast into m.R;
+//   - m.gated, the HC gate-up result, is written by the wu projection and read by gr_mix_r / gr_mix to form
+//     mixed / mixed_bf / mixed_h; the attention half uses the region only after that (GDN/QSA projections on
+//     the in-order compute queue), and the hyper-connection kernels touch none of the region.
+// The region is idle from the chunk's start until layer 0's attention, and from gr_mix's end until the next
+// layer's gated write, so both can sit at its base.  On q4_lite (N 2048, HC 4) this drops T*(D+N)*4 bytes from
+// the loan: 40 KiB per token, ~200 cache slots at a 19K-token chunk, which is what lets --prefill auto hold such
+// a prompt in one chunk on a 12 GB card.  It applies where the region is at least one T*D float image and is
+// not the paired (bmg_window) layout, whose pieces alias its own buffers.
+inline bool lead_in_region(uint64_t region, size_t T, bool paired, bool reuse_hc) {
+    return !paired && !reuse_hc && region >= (uint64_t) T * (size_t) D * sizeof(float);
+}
+
+// The batched PLE block's per-token scratch (key, qn, gated, value, gate, e16 + alignment slack): the count the
+// block's sub-batch size is priced with.
+inline uint64_t ple_batch_per_token(bool f16_io) {
+    return (uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * (bf16x2(f16_io) ? 4 : 2) + 4096;
+}
+// The PLE rows a chunk reads (m.ple_emb, T*N floats) die at layer 1's PLE block; the region is idle while that
+// block runs (the block carves its own scratch from it).  Where the region holds the rows AND a whole chunk's PLE
+// scratch, the rows sit at the region's base and the scratch is carved after them - the T*N*4-byte buffer leaves
+// the loan: 8 KiB a token (~62 slots at a 19,456-token chunk), which on this q4_lite pack is what lets a
+// 19,281-token prompt keep one chunk at the default 90% lend.
+inline bool ple_emb_in_region(uint64_t region, size_t T, bool paired, bool f16_io) {
+    return !paired && region >= (uint64_t) T * ((uint64_t) N * sizeof(float) + ple_batch_per_token(f16_io));
+}
+
 bool Prefill::carve(size_t T, void* alloc) {
     Impl& m = *impl_;
     Alloc& o = *static_cast<Alloc*>(alloc);
@@ -2324,21 +2358,42 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.later_inj = o.take<float>(T * HC, ok);
     }
     const bool reuse_hc = share_gate_workspace(layout_ok, T, m.g->n_expert, fused_layout(T, m.src != nullptr));
+    // The attention half's and the MoE half's scratch: one region, priced before the lead-in buffers so that
+    // lead_in_region knows whether they can live in its first bytes.
+    strata::kernels::QsaShapes s = core::qsa_shapes(g);
+    m.cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
+    m.attn_batch = attn_batch_for(T);
+    m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    const bool fz = fused_layout(T, m.src != nullptr);
+    m.fused_bufs = fz;
+    const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz);
+    const auto reuse = paired ? BmgWorkspaceReuse{} : bmg_workspace_reuse(layout_ok, T, m.g->n_expert, fz, m.src != nullptr);
+    uint64_t region =
+        std::max({gdn_set_bytes(T, reuse.gdn_outputs),
+                  qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, reuse.qsa_projections),
+                  moe_set_bytes(layout_ok, T, m.g->n_expert, fz, reuse), bmg_ple_workspace_floor(T, reuse)});
+    if (paired) region = std::max(region, pair_region(T));
+#ifdef STRATA_Q4_LITE
+    const bool alias_hc = o.alias_hc;
+#else
+    const bool alias_hc = false;
+#endif
+    const bool lead = !alias_hc && lead_in_region(region, T, paired, reuse_hc);
     // Embedding broadcast completes before the first block output uses bo.
 #ifdef STRATA_Q4_LITE
-    m.emb = (reuse_hc || o.alias_hc) ? nullptr : o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
+    m.emb = (reuse_hc || o.alias_hc || lead) ? nullptr : o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
 #else
-    m.emb = reuse_hc ? nullptr : o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
+    m.emb = (reuse_hc || lead) ? nullptr : o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
 #endif
     m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
     m.grs = o.take<float>(T * HC, ok);
 #ifdef STRATA_Q4_LITE
     m.xn16 = o.alias_hc ? nullptr : o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok);
     m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
-    m.gated = (reuse_hc || o.alias_hc) ? nullptr : o.take<float>(T * D, ok); m.inj = o.take<float>(T * HC, ok);
+    m.gated = (reuse_hc || o.alias_hc || lead) ? nullptr : o.take<float>(T * D, ok); m.inj = o.take<float>(T * HC, ok);
 #else
     m.xn16 = o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
-    m.gated = reuse_hc ? nullptr : o.take<float>(T * D, ok); m.inj = o.take<float>(T * HC, ok);
+    m.gated = (reuse_hc || lead) ? nullptr : o.take<float>(T * D, ok); m.inj = o.take<float>(T * HC, ok);
 #endif
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<float>(T * N, ok);
@@ -2350,22 +2405,9 @@ bool Prefill::carve(size_t T, void* alloc) {
     if (bf16x2_hc(m.f16_io)) { m.xn16_lo = o.take<uint16_t>(T * D, ok); m.lo16_lo = o.take<uint16_t>(T * LR, ok); }
     if (bf16x2(m.f16_io)) m.mixed_bf_lo = o.take<uint16_t>(T * N, ok);
     m.steps_dev = o.take<int32_t>(T * strata::kernels::kStepCount, ok);
-    strata::kernels::QsaShapes s = core::qsa_shapes(g);
-    m.cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
-    m.attn_batch = attn_batch_for(T);
-    m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
-        const bool fz = fused_layout(T, m.src != nullptr);
-        m.fused_bufs = fz;
-        const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz);
-        const auto reuse = paired ? BmgWorkspaceReuse{} : bmg_workspace_reuse(layout_ok, T, m.g->n_expert, fz, m.src != nullptr);
-        uint64_t region =
-            std::max({gdn_set_bytes(T, reuse.gdn_outputs),
-                      qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, reuse.qsa_projections),
-                      moe_set_bytes(layout_ok, T, m.g->n_expert, fz, reuse), bmg_ple_workspace_floor(T, reuse)});
         if (paired) {
-            region = std::max(region, pair_region(T));
             auto& a = m.pieces[1];
             a.shared = reinterpret_cast<float*>(m.xn16);
             a.weight = a.shared + T * N;
@@ -2379,6 +2421,10 @@ bool Prefill::carve(size_t T, void* alloc) {
         // HC finishes mixing its gates before GDN, QSA or MoE uses this arena.
         if (reuse_hc) {
             if (region < T * D * sizeof(float)) return false;
+            m.gated = reinterpret_cast<float*>(base);
+        } else if (lead) {
+            if (region < T * D * sizeof(float)) return false;
+            m.emb = reinterpret_cast<float*>(base);
             m.gated = reinterpret_cast<float*>(base);
         }
         m.region_bytes = region;
@@ -2522,7 +2568,10 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
     }
     const uint64_t post_ring_lo = o.used;
-    m.ple_emb = o.take<float>(T * N, ok);
+    // PLE rows: at the region's base where the region holds them and the PLE block's scratch together (see
+    // ple_emb_in_region), else a buffer of their own.
+    const bool ple_reg = ple_emb_in_region(region, T, paired, m.f16_io);
+    m.ple_emb = ple_reg ? reinterpret_cast<float*>(m.region) : o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
     take_stage(o, ss, s, m.stage, ok);
     if (o.base != nullptr && ok) {
@@ -3361,31 +3410,36 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
         f(T * HC);
     }
     const bool reuse_hc = share_gate_workspace(layout_ok, T, g.n_expert, fused_layout(T, src));
+    // The shared attention/MoE region is priced first: lead_in_region (see carve) decides whether emb and gated
+    // live in its first bytes, and then the loan must not count them again.
+    strata::kernels::QsaShapes s = core::qsa_shapes(g);
+    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
+    const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    const bool fz_b = fused_layout(T, src);
+    const auto reuse = paired ? BmgWorkspaceReuse{} : bmg_workspace_reuse(layout_ok, T, g.n_expert, fz_b, src);
+    uint64_t region =
+        std::max({paired ? pair_region(T) : uint64_t(0), gdn_set_bytes(T, reuse.gdn_outputs),
+                  qsa_set_bytes(T, cap, max_blocks, 256, attn_batch_for(T), s, reuse.qsa_projections),
+                  moe_set_bytes(layout_ok, T, g.n_expert, fz_b, reuse), bmg_ple_workspace_floor(T, reuse)});
+    if (paired) region = std::max(region, pair_region(T));
+    const bool lead = lead_in_region(region, T, paired, reuse_hc);
     if (ring_bytes_on()) {
-        if (!reuse_hc) f(T * N);
+        if (!reuse_hc && !lead) f(T * N);
         f(T * D);
         if (gr_unfused()) f(T * D);
         f(T * HC);
     } else {   // STRATA_RING_BYTES=0: 0.1.39's count
-        if (!reuse_hc) f(T * N);
+        if (!reuse_hc && !lead) f(T * N);
         f(T * D); f(T * D);
     }
     o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok);
-    if (!reuse_hc) f(T * D);
+    if (!reuse_hc && !lead) f(T * D);
     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); f(T * N);
     const bool f16_io = prompt_f16();   // the current device's mode (the stage's), as Prefill::init will decide it
     if (bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
     if (bf16x2(f16_io)) o.take<uint16_t>(T * N, ok);
     o.take<int32_t>(T * strata::kernels::kStepCount, ok);
-    strata::kernels::QsaShapes s = core::qsa_shapes(g);
-    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
-    const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    const auto reuse = paired ? BmgWorkspaceReuse{} : bmg_workspace_reuse(layout_ok, T, g.n_expert, fused_layout(T, src), src);
-    o.take<uint8_t>((size_t)std::max(
-                        {paired ? pair_region(T) : uint64_t(0), gdn_set_bytes(T, reuse.gdn_outputs),
-                         qsa_set_bytes(T, cap, max_blocks, 256, attn_batch_for(T), s, reuse.qsa_projections),
-                         moe_set_bytes(layout_ok, T, g.n_expert, fused_layout(T, src), reuse), bmg_ple_workspace_floor(T, reuse)}),
-                    ok);
+    o.take<uint8_t>((size_t) region, ok);
     for (int i = 0; i < dq_slots(); ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
@@ -3400,7 +3454,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     } else {
         for (int i = 0; i < ring_n; ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     }
-    f(T * N);
+    if (!ple_emb_in_region(region, T, paired, f16_io)) f(T * N);
     f((size_t) strata::kernels::NG_HC_DIM);
     strata::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
@@ -3424,6 +3478,25 @@ int64_t Prefill::ring_cap_for(int64_t old_chunk) {
     // 0.1.39 size and the scan only looks for a bigger chunk next to it (IQ3_XXS unpinned 6144/96 -> 6912/96: +9%).
     constexpr int64_t kKeepRingChunk = 6144;
     return old_chunk >= kKeepRingChunk ? ring_default_slots() : ring_max_slots();
+}
+
+// The ring the auto scan's `room >= floor` test must leave room for.  The budget only becomes ring slots while the
+// stream-all walk runs: with g_nonres_share >= 0.10 (or below stream_all_min, or STRATA_PREFILL_STREAM_ALL=0)
+// ring_slots() returns STAGE whatever the budget says.  Requiring `cap` there reserved VRAM the ring never takes;
+// on the q4_lite pack (77% streamed, 2344 cache slots, 16384-token chunk borrowing 1792) cap = 384 slots ~ 1 GiB
+// that held the auto chunk at 16640 where a 19281-token prompt fits in one chunk at ~2100 slots.
+int64_t Prefill::ring_floor_slots(int64_t chunk, int64_t cap) {
+    if (!stream_all_on() || (size_t) chunk < (size_t) stream_all_min()) return (int64_t) STAGE;
+    // An explicit STRATA_PREFILL_RING (or a layer split's override) pins the ring ring_slots() resolves to; the scan
+    // must leave THAT many slots, not the budget's cap - the budget is ignored for an override, and demanding 384
+    // slots there held a q4_lite 19K prompt at a 16384 chunk where a 96-slot streamed ring fits 19456 in one chunk.
+    const char* v = std::getenv("STRATA_PREFILL_RING");
+    const int r = v != nullptr && v[0] != '\0' ? std::atoi(v) : g_ring_override > 0 ? g_ring_override : 0;
+    if (r > 0) {
+        if (r == STAGE) return (int64_t) STAGE;
+        return (int64_t) (r < 16 ? 16 : r > ring_cap() ? ring_cap() : r);
+    }
+    return cap;
 }
 
 // the unpinned arm keeps its measured 96 (the PR's rule; the byte budget would have been ~49 slots on IQ3_S)
@@ -4699,11 +4772,15 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 const auto tp = Clock::now();
                 const strata::kernels::PleWeights& pw = ss.ple.w;
                 constexpr int64_t HD = strata::kernels::NG_HC_DIM;
-                const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
-                const int64_t SB = std::min<int64_t>(T, (int64_t) (ple_batch_bytes / per_token));
+                const uint64_t per_token = ple_batch_per_token(m.f16_io);
+                // the rows at the region's base when ple_emb_in_region put them there; the scratch follows them
+                const bool ple_reg = (const uint8_t*) m.ple_emb == m.region;
+                const uint64_t emb_bytes = ple_reg ? (uint64_t) T * N * sizeof(float) : 0;
+                const uint64_t scratch_bytes = ple_batch_bytes - std::min<uint64_t>(ple_batch_bytes, emb_bytes);
+                const int64_t SB = std::min<int64_t>(T, std::max<int64_t>(1, (int64_t) (scratch_bytes / per_token)));
                 for (int64_t s0 = 0; s0 < T; s0 += SB) {
                     const int64_t nb = std::min(SB, T - s0);
-                    uint8_t* q = m.region;
+                    uint8_t* q = m.region + emb_bytes;
                     auto carve_f = [&](size_t n) { float* p = (float*) q; q += (n * 4 + 255) & ~(size_t) 255; return p; };
                     float* key = carve_f((size_t) nb * HD);
                     float* qn = carve_f((size_t) nb * HD);
