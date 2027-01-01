@@ -64,8 +64,19 @@ inline void ensure_sycl_env_init() {
         setenv(k, v, 0);
 #endif
     };
-    set_default("SYCL_UR_USE_LEVEL_ZERO_V2", "1");
-    set_default("UR_LOADER_USE_LEVEL_ZERO_V2", "1");
+    // #11614: keep SYCL_UR_USE_LEVEL_ZERO_V2 and UR_LOADER_USE_LEVEL_ZERO_V2 synchronized when either
+    // is overridden by the user/profile; forcing "1" on only the unset half mixes v1 and v2 adapters
+    // and triggers UR_RESULT_ERROR_UNSUPPORTED_FEATURE (error 44) on oneAPI 2026.2+.
+    const char* sycl_v2 = std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2");
+    const char* ur_v2 = std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2");
+    if (sycl_v2 != nullptr && ur_v2 == nullptr) {
+        set_default("UR_LOADER_USE_LEVEL_ZERO_V2", sycl_v2);
+    } else if (ur_v2 != nullptr && sycl_v2 == nullptr) {
+        set_default("SYCL_UR_USE_LEVEL_ZERO_V2", ur_v2);
+    } else {
+        set_default("SYCL_UR_USE_LEVEL_ZERO_V2", "1");
+        set_default("UR_LOADER_USE_LEVEL_ZERO_V2", "1");
+    }
     set_default("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1");
     set_default("ZE_FLAT_DEVICE_HIERARCHY", "FLAT");
     set_default("SYCL_CACHE_PERSISTENT", "0");
@@ -207,6 +218,7 @@ inline IntelGpuGen intel_gpu_gen(const sycl::device& d) {
     }
     return IntelGpuGen::Unknown;
 }
+
 // #7135: BMG-G21 (Arc B580 / B570 / Pro B50, PCI 0xE200..0xE21F) and integrated Xe2/Xe3 GPUs vs discrete BMG-G31 (Arc Pro B60 / B65 / B70, 0xE220+).
 inline bool intel_gpu_bmg_g21(const sycl::device& d) {
     if (!d.is_gpu()) return false;
@@ -231,15 +243,6 @@ inline bool intel_gpu_bmg_g21(const sycl::device& d) {
         }
     }
     return false;
-}
-
-// STRATA_WINDOWS_PATCH: Windows 没有 /sys/class/drm，intel_gpu_driver() 恒为空；
-// 此时按设备世代判断该卡是否会因读取 pageable 主机内存而 page-fault。
-inline bool intel_gpu_pageable_host_faults(const sycl::device& d) {
-    const std::string& drv = intel_gpu_driver();
-    if (drv == "xe") return true;
-    if (!drv.empty()) return false;   // i915: 内核可以读普通主机内存
-    return intel_gpu_gen(d) == IntelGpuGen::Battlemage;
 }
 // The Battlemage decode controls of PR #4185 (glorysdj): unset = `bm_default` for a Battlemage device and off for every other
 // device (Arc A-series included); a set value turns the control on ("1") or off ("0") whatever the device, as before. The

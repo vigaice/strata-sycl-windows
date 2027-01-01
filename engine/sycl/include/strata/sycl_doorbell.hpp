@@ -165,7 +165,7 @@ inline uint32_t spin_bound_for(long env_override, const std::string& driver, boo
 #else
     if (cpu_or_pipe_waits) return 2000000u;
     if (driver == "xe") return host_waits ? 1000000u : 20000u;
-    if (driver.empty() && battlemage) return (host_waits || long_drafts) ? 2000000u : 20000u;  // STRATA_WINDOWS_PATCH
+    if (driver.empty() && battlemage) return long_drafts ? 2000000u : 20000u;
     return 2000000u;
 #endif
 }

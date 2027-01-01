@@ -357,6 +357,55 @@ void test_prefill_type(int ggml_type, const char* name, int K, int N, int T, boo
     ck(cudaFree(d_ref), "f"); ck(cudaFree(d_got), "f");
 }
 
+#if defined(STRATA_Q4_LITE)
+// For each peak from 0 to 127 units of 2^-24, cover every signed magnitude
+// up to that peak. Each 32-element block has a +/- peak pair and zero sum.
+void test_prefill_tiny_q8(cudaStream_t s) {
+    constexpr int T = 128, K = 512, blocks = K / 32;
+    std::vector<uint16_t> input(T * K);
+    for (int peak = 0; peak < T; ++peak) {
+        for (int b = 0; b < blocks; ++b) {
+            auto* x = input.data() + peak * K + 32 * b;
+            for (int j = 0; j < 16; ++j) {
+                const int magnitude = j == 0 ? peak : (15 * b + j - 1) % (peak + 1);
+                x[2 * j] = uint16_t(magnitude);
+                x[2 * j + 1] = uint16_t(0x8000 | magnitude);
+            }
+        }
+    }
+    const size_t bytes = strata::kernels::dense_i8_tc_prefill_scratch_bytes(T, K);
+    std::vector<uint8_t> result(bytes);
+    uint16_t* dx = nullptr;
+    void* dq = nullptr;
+    ck(cudaMalloc(&dx, input.size() * 2), "tiny FP16");
+    ck(cudaMalloc(&dq, bytes), "tiny Q8_1");
+    ck(cudaMemcpyAsync(dx, input.data(), input.size() * 2, cudaMemcpyHostToDevice, s), "tiny upload");
+    const auto rc = strata::kernels::dense_i8_tc_prefill_quantize_x(dx, T, K, dq, bytes, s);
+    if (rc != strata::kernels::DenseI8PrefillStatus::Submitted || bytes != T * blocks * 36u) {
+        std::fprintf(stderr, "FAIL tiny Q8_1 quantization or block size\n");
+        std::exit(1);
+    }
+    ck(cudaMemcpyAsync(result.data(), dq, bytes, cudaMemcpyDeviceToHost, s), "tiny download");
+    ck(cudaStreamSynchronize(s), "tiny sync");
+    cudaFree(dx);
+    cudaFree(dq);
+    int bad = 0, lost = 0;
+    for (int i = 0; i < T * blocks; ++i) {
+        const auto* q = result.data() + 36 * i;
+        const int scale = q[0] | (q[1] << 8);
+        if (i >= blocks && scale == 0) ++lost;
+        if (scale != (i >= blocks ? 1 : 0) || q[2] != 0 || (q[3] & 0x7f) != 0) ++bad;
+        for (int j = 0; j < 32; ++j) {
+            const auto h = input[i * 32 + j];
+            const int expected = (h & 0x8000) ? -(h & 0x3ff) : (h & 0x3ff);
+            if (int8_t(q[4 + j]) != expected) ++bad;
+        }
+    }
+    std::printf("tiny Q8_1: %d nonzero blocks with zero scale, %d mismatched fields\n", lost, bad);
+    if (bad) std::exit(1);
+}
+#endif
+
 void test_prefill_qwen4_and_edges(bool bench, cudaStream_t s) {
     using strata::kernels::DenseI8PrefillStatus;
     struct Shape { const char* tag; int K; int N; int ggml_type; };
@@ -610,6 +659,121 @@ int main(int argc, char** argv) {
     const bool bench_l2act = argc > 1 && std::strcmp(argv[1], "--bench-l2act") == 0;
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");
+
+#if defined(STRATA_Q4_LITE)
+    if (argc > 1 && std::strcmp(argv[1], "--tiny-q8") == 0) {
+        test_prefill_tiny_q8(s);
+        ck(cudaStreamDestroy(s), "destroy");
+        return 0;
+    }
+#endif
+
+    if (argc > 1 && std::strcmp(argv[1], "--exact-cuda") == 0) {
+        const bool do_bench = argc > 2 && std::strcmp(argv[2], "--bench") == 0;
+        auto check_exact = [&](int ggml_type, const char* tag, int n_in, int n_out, const std::vector<int>& ts) {
+            std::mt19937 rng(42001u + (unsigned) ggml_type * 131u + (unsigned) n_in * 7u + (unsigned) n_out);
+            std::vector<uint8_t> h_w;
+            fill_weights(ggml_type, n_in, n_out, h_w, rng);
+            std::vector<float> h_x((size_t) 128 * (size_t) n_in);
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            for (float& v : h_x) v = nd(rng);
+            const size_t x_row_b = strata::kernels::native_q8_1_bytes(n_in, 1);
+            uint8_t *d_w = nullptr, *d_xq = nullptr;
+            float *d_x = nullptr, *d_ref = nullptr, *d_got = nullptr;
+            ck(cudaMalloc(&d_w, h_w.size()), "ex w");
+            ck(cudaMalloc(&d_x, h_x.size() * 4u), "ex x");
+            ck(cudaMalloc(&d_xq, 128u * x_row_b), "ex xq");
+            ck(cudaMalloc(&d_ref, (size_t) 128 * (size_t) n_out * 4u), "ex ref");
+            ck(cudaMalloc(&d_got, (size_t) 128 * (size_t) n_out * 4u), "ex got");
+            ck(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice), "ex H2D w");
+            ck(cudaMemcpy(d_x, h_x.data(), h_x.size() * 4u, cudaMemcpyHostToDevice), "ex H2D x");
+            for (int t0 = 0; t0 < 128; t0 += 8) {
+                strata::kernels::native_quantize_q8_1(d_x + (size_t) t0 * n_in, d_xq + (size_t) t0 * x_row_b, n_in, 8, s);
+            }
+            // Reference: T=1 native_mmvq per token (exact scalar DP4A baseline!)
+            for (int t = 0; t < 128; ++t) {
+                if (ggml_type == 8)
+                    strata::kernels::native_q8_0_mmvq(d_w, d_xq + (size_t) t * x_row_b, d_ref + (size_t) t * n_out, n_in, n_out, 1, s);
+                else
+                    strata::kernels::native_q6_k_mmvq(d_w, d_xq + (size_t) t * x_row_b, d_ref + (size_t) t * n_out, n_in, n_out, 1, s);
+            }
+            ck(cudaStreamSynchronize(s), "ex ref sync");
+            std::vector<float> h_ref((size_t) 128 * (size_t) n_out);
+            ck(cudaMemcpy(h_ref.data(), d_ref, h_ref.size() * 4u, cudaMemcpyDeviceToHost), "ex D2H ref");
+
+            for (int T : ts) {
+                ck(cudaMemsetAsync(d_got, 0xff, (size_t) T * (size_t) n_out * 4u, s), "ex poison");
+                if (!strata::kernels::dense_i8_tc_mmvq_exact_cuda(ggml_type, d_w, d_xq, d_got, n_in, n_out, T, s)) {
+                    std::fprintf(stderr, "FAIL exact_cuda launch %s %dx%d T=%d\n", tag, n_out, n_in, T);
+                    std::exit(1);
+                }
+                ck(cudaStreamSynchronize(s), "ex sync");
+                std::vector<float> h_got((size_t) T * (size_t) n_out);
+                ck(cudaMemcpy(h_got.data(), d_got, h_got.size() * 4u, cudaMemcpyDeviceToHost), "ex D2H got");
+                uint32_t max_ulp = 0;
+                size_t first_bad = 0;
+                for (size_t i = 0; i < h_got.size(); ++i) {
+                    uint32_t a, b;
+                    std::memcpy(&a, &h_ref[i], 4);
+                    std::memcpy(&b, &h_got[i], 4);
+                    if (a != b) {
+                        const int32_t ia = (a & 0x80000000u) ? -(int32_t) (a & 0x7fffffffu) : (int32_t) a;
+                        const int32_t ib = (b & 0x80000000u) ? -(int32_t) (b & 0x7fffffffu) : (int32_t) b;
+                        const uint32_t u = (uint32_t) std::abs(ia - ib);
+                        if (u > max_ulp) { max_ulp = u; first_bad = i; }
+                    }
+                }
+                if (max_ulp != 0) {
+                    std::fprintf(stderr, "FAIL EXACT_0ULP %s %dx%d T=%d: max_ulp=%u at idx=%zu (ref=%.8g got=%.8g)\n",
+                                 tag, n_out, n_in, T, max_ulp, first_bad, h_ref[first_bad], h_got[first_bad]);
+                    std::exit(1);
+                }
+                if (do_bench && (T == 8 || T == 16 || T == 32 || T == 64 || T == 128)) {
+                    cudaEvent_t e0, e1;
+                    ck(cudaEventCreate(&e0), "e0"); ck(cudaEventCreate(&e1), "e1");
+                    constexpr int NI = 20;
+                    auto run_dp4a = [&]() {
+                        for (int t0 = 0; t0 < T; t0 += 8) {
+                            const int nt = std::min(8, T - t0);
+                            if (ggml_type == 8)
+                                strata::kernels::native_q8_0_mmvq(d_w, d_xq + (size_t) t0 * x_row_b, d_ref + (size_t) t0 * n_out, n_in, n_out, nt, s);
+                            else
+                                strata::kernels::native_q6_k_mmvq(d_w, d_xq + (size_t) t0 * x_row_b, d_ref + (size_t) t0 * n_out, n_in, n_out, nt, s);
+                        }
+                    };
+                    for (int i = 0; i < 3; ++i) run_dp4a();
+                    ck(cudaEventRecord(e0, s), "r0");
+                    for (int i = 0; i < NI; ++i) run_dp4a();
+                    ck(cudaEventRecord(e1, s), "r1"); ck(cudaEventSynchronize(e1), "s1");
+                    float ms_ref = 0.f; ck(cudaEventElapsedTime(&ms_ref, e0, e1), "el"); ms_ref /= NI;
+
+                    for (int i = 0; i < 3; ++i) strata::kernels::dense_i8_tc_mmvq_exact_cuda(ggml_type, d_w, d_xq, d_got, n_in, n_out, T, s);
+                    ck(cudaEventRecord(e0, s), "r0");
+                    for (int i = 0; i < NI; ++i) strata::kernels::dense_i8_tc_mmvq_exact_cuda(ggml_type, d_w, d_xq, d_got, n_in, n_out, T, s);
+                    ck(cudaEventRecord(e1, s), "r1"); ck(cudaEventSynchronize(e1), "s1");
+                    float ms_ex = 0.f; ck(cudaEventElapsedTime(&ms_ex, e0, e1), "el"); ms_ex /= NI;
+
+                    const double gb = (double) h_w.size() / 1e9;
+                    std::printf("  EXACT_0ULP %-6s %6dx%-4d T=%3d: 0-ULP | dp4a=%.3f ms  exact_tc=%.3f ms (%.0f GB/s)  speedup=%.2fx\n",
+                                tag, n_out, n_in, T, ms_ref, ms_ex, gb / (ms_ex * 1e-3), ms_ref / ms_ex);
+                    ck(cudaEventDestroy(e0), "d0"); ck(cudaEventDestroy(e1), "d1");
+                } else {
+                    std::printf("  EXACT_0ULP %-6s %6dx%-4d T=%3d: max_ulp=0 OK\n", tag, n_out, n_in, T);
+                }
+            }
+            ck(cudaFree(d_w), "f"); ck(cudaFree(d_x), "f"); ck(cudaFree(d_xq), "f");
+            ck(cudaFree(d_ref), "f"); ck(cudaFree(d_got), "f");
+        };
+        check_exact(8,  "Q8_0",  512,   2048, {1, 8, 16, 32, 64, 128});
+        check_exact(8,  "Q8_0", 2048,   4097, {1, 8, 16, 32, 64, 128});
+        check_exact(8,  "Q8_0", 2048,   8192, {1, 8, 16, 32, 64, 128});
+        check_exact(8,  "Q8_0", 4096,   2048, {1, 8, 16, 32, 64, 128});
+        check_exact(14, "Q6_K", 2048,   4097, {1, 8, 16, 32, 64, 128});
+        check_exact(14, "Q6_K", 2048, 248320, {8, 16, 32, 64, 128});
+        ck(cudaStreamDestroy(s), "destroy");
+        std::printf("dense_i8_tc_test --exact-cuda: ok\n");
+        return 0;
+    }
 
     if (argc > 1 && std::strcmp(argv[1], "--inplace-q8") == 0) {
         using namespace strata::kernels;
@@ -1490,6 +1654,9 @@ int main(int argc, char** argv) {
         for (auto [ty, nm] : types) {
             test_prefill_type(ty, nm, 2560, 8192, bench ? 2048 : 131, bench, s);
         }
+#if defined(STRATA_Q4_LITE)
+        test_prefill_tiny_q8(s);
+#endif
         test_prefill_qwen4_and_edges(bench, s);
     }
     ck(cudaStreamDestroy(s), "destroy");

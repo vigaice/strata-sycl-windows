@@ -30,11 +30,13 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (("librocm_sysdeps_*",), ("rocm-sysdeps.txt",)),
     (("libhipblas*", "hipblas*.dll", "libhipblaslt*", "librocblas*", "rocblas*.dll", "librocsolver*", "rocsolver*.dll", "libtensilelite*", "origami*.dll", "liborigami*",
       "librocroller*", "libroctx64*"), ("rocm-math-libs.txt",)),
+    # The ROCm toolchain's OpenMP runtime is LLVM's, not ROCm's: it needs the LLVM OpenMP notice, not the comgr/LLVM one
+    (("libomp*",), ("llvm-openmp.txt",)),
     # NVIDIA
     (("libcudart*", "cudart64_*.dll", "libcublas*", "cublas*.dll", "libnvrtc*", "nvrtc*.dll", "libcufft*", "cufft*.dll"), ("nvidia-cuda-runtime.txt",)),
     # Intel oneAPI
     (("libsycl*", "sycl*.dll", "libur_*", "ur_*.dll", "libumf*", "umf.dll", "libmkl_*", "mkl_*.dll", "libimf*", "libsvml*", "svml*.dll", "libirng*", "libintlc*", "libiomp5*", "libiomp5md.dll",
-      "libmmd.dll", "libpi_*", "libimalloc*", "tbb*.dll"), ("intel-oneapi.txt",)),   # STRATA_WINDOWS_PATCH: the Windows SYCL package bundles Intel's imalloc and TBB (oneMKL's threading), both under the oneAPI licence set
+      "libmmd.dll", "libpi_*"), ("intel-oneapi.txt",)),
     (("libhwloc*",), ("libhwloc.txt",)),
     # Microsoft Visual C++ runtime
     (("vcruntime140*.dll", "msvcp140*.dll", "vcomp140*.dll", "concrt140*.dll", "vcamp140*.dll", "vccorlib140*.dll"), ("microsoft-vc-runtime.txt",)),
