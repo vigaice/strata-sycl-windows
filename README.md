@@ -3,261 +3,201 @@
 **English** | [简体中文](README.zh-CN.md)
 
 Strata's inference engine for Intel GPUs on Windows: the SYCL backend built with the MSVC / clang-cl
-toolchain, packaged as the engine components the desktop client loads. The 0.1.83 release rebuilds the
-`q4_lite` component (`strata.exe` for Qwen4) with prefill memory and streaming optimisations; the
-default-geometry engine (`strata.exe`) and `strata-inkling.exe` from the 0.1.74 release remain valid and
-are not rebuilt here.
+toolchain, packaged as the engine components the desktop client loads. The **0.1.100 release upgrades
+all four engines** (`strata-engine`, `strata-q4-lite`, `strata-dsv41`, `strata-nemochonk`) to the
+upstream v0.2.48 baseline, compiles every one with `bmg-g21` AOT, and carries forward the local
+Windows port and optimisations.
 
 > **This is a derived branch, not an official release.**
 > It carries the engine subtree of [Niko1221/Strata](https://github.com/Niko1221/Strata) at commit
-> `4f07a6b1821d` (engine 0.1.83, app 0.2.33 / Control 0.1.83), plus the Windows port and the q4_lite
-> prefill changes on top. It is not affiliated with, endorsed by, or supported by the upstream project.
-> Bug reports about the port belong here; bugs in the engine itself belong upstream.
-
-## Why this exists
-
-The upstream SYCL backend is developed and tested on Linux. On Windows the same source needs a different
-toolchain (clang-cl in MSVC compatibility mode, a dynamic CRT, no `sysfs`), and two upstream assumptions
-about the driver silently break. The result of those breaks was not a build error but a hung card, so
-they are worth stating plainly:
-
-- A B580 accepted `--pcie-frac 0.55`, the GPU read pageable host memory, and the first verify window
-  hung at layer 0 with the card idle.
-- With `--spec` and the MTP layer present, the decode window kept a 20,000-read host bound while the CPU
-  served experts, and windows were discarded whenever the CPU pool stalled.
-
-Both are fixed here. The rest is mechanical: the `/MT` versus `-fsycl` conflict, clang-cl spellings of
-Intel compiler flags, a `static table` workaround for an icx `ldexpf` link failure, and the UTF-8
-manifest. Upstream has already absorbed the POSIX I/O shims, `memmem`, the `IntelLLVM` checks and most
-of the SSE4.1 handling, so the replayed port is 11 edits across 7 files.
-
-Separately from the port, this branch carries the Qwen4/q4_lite prefill memory and auto-chunk changes
-described under "The 0.1.83 release" below (3 files under `engine/sycl/src/prefill`,
-`engine/include/strata/prefill`, and `engine/sycl/src/program/generate.cpp`).
+> `0ad1f3d24` (v0.2.48 / Control 0.1.100 / Engine 0.1.100), plus the Windows port and local
+> optimisations on top. It is not affiliated with, endorsed by, or supported by the upstream project.
+> Reports about the port belong here; bugs in the engine itself belong upstream.
 
 ## Baseline
 
 | | |
 | --- | --- |
 | Upstream | `https://github.com/Niko1221/Strata` |
-| Commit | `4f07a6b1821d` |
-| Upstream version | Control 0.2.33 / Engine 0.1.83 |
+| Commit | `0ad1f3d24` (synced from `464a7bde8` / v0.2.44; 925 commits, 3747 files) |
+| Upstream version | v0.2.48 / Control 0.1.100 / Engine 0.1.100 |
 | Toolchain | Intel oneAPI 2026.2, MSVC 14.44, Ninja |
-| License | MIT (see `LICENSE`) |
+| AOT target | `bmg-g21` (Intel Arc B580 / B570 / Pro B60) |
+| License | MIT (see `LICENSE`, `NOTICE`) |
 
-Each new upstream version is imported as an unmodified engine tree, followed by one commit that replays
-the marked Windows port. Every port change carries the `STRATA_WINDOWS_PATCH` marker, so
-`git grep STRATA_WINDOWS_PATCH` lists the whole port with its reasoning inline.
+Every upstream upgrade is split into separate commits: import the unmodified engine subtree, replay the
+`STRATA_WINDOWS_PATCH`-marked Windows port, replay the local optimisations, then update build scripts and
+documentation. `git grep STRATA_WINDOWS_PATCH` lists every port point with its in-source rationale.
 
-## What is here
+## Repository layout
 
 | Path | |
 | --- | --- |
-| `engine/` | the engine: all backends, SYCL kernels, host runtime, tests |
-| `tools/packaging/` | packaging tools that build a component from the binaries |
-| `scripts/` | Windows build scripts: SYCL, Inkling, vision, AOT and packaging |
-| `patches/terminal-vision-crt-sse41.patch` | the `CMakeLists.txt` edits the vision tool needs |
-| `patches/control/` | client-side patches for locally built Inkling engines |
-| `settings/` | measured launch settings, including the Qwen4 / B580 profile |
+| `engine/` | Engine: all backends, SYCL kernels, host runtime, tests |
+| `tools/packaging/` | Tools to build engine components from compiler output |
+| `scripts/` | Windows build scripts (main / q4_lite / dsv41 / nemochonk / vision), packaging scripts and A/B harness (`scripts/ab/`) |
+| `patches/` | CRT/SSE4.1 patch for the vision tool, Control-side Inkling patches |
+| `settings/` | Working launch profiles, including Qwen4 / B580 |
+| `AB-RELEASE-0100.md` / `AB-RELEASE-0100.zh-CN.md` | Qwen4 and DeepSeek A/B results for the 0.1.100 release |
+| `AB-TUNING-0183.md`, `AB-TUNING-qwen4.md` | Historical tuning logs from the 0.1.83 / 0.1.74 era |
 
-The desktop client (`app/`), the terminal (`terminal/`) and the documentation set (`docs/`) are not part
-of this branch. `tools/packaging/` imports `strata_control` from upstream's `terminal/`; put that
-directory on `PYTHONPATH` when packaging (an installed Control tree also carries it).
+The desktop client (`app/`), terminal (`terminal/`) and documentation set (`docs/`) are not part of this
+branch. `tools/packaging/` needs `strata_control` from upstream's `terminal/` (the Control directory of an
+installed client also provides this package on `PYTHONPATH`).
 
-## The 0.1.83 release: q4_lite engine for Qwen4
+## 0.1.100 engine components
 
-| | q4_lite (0.1.83) | default & Inkling (still 0.1.74) |
+All four are built with oneAPI 2026.2 + Ninja + `-Aot bmg-g21`, and pass `package_engine.py --verify`
+and `binary_deps.py` checks. Manifests are unsigned.
+
+| Component id | Entry executables | exe bytes | Files | Directory size | `engine-component.json` sha256 |
+| --- | --- | ---: | ---: | ---: | --- |
+| `strata-engine` (main) | `strata.exe`, `strata-vision.exe` | 158,446,080 / 706,560 | 38 | 563.63 MiB | `ee7e47cf16af10bad5aa5cf6f046fd607d9629e2f1c3bf1e04dec453e06fc0a0` |
+| `strata-q4-lite` | `strata.exe`, `strata-device.exe`, `strata-vision.exe` | 263,984,640 / 83,968 / 706,560 | 39 | 664.36 MiB | `f7770edb2d7d803c9dc363b942d4d6bd87d2829f50997f835e982fd82d6d58f8` |
+| `strata-dsv41` | `strata-dsv41.exe` | 98,831,872 | 31 | 320.09 MiB | `b223eab69df2d7e30e72277bf56d7e55c892905e8dc09374945511eafb497236` |
+| `strata-nemochonk` | `strata-nemochonk.exe` | 44,224,512 | 31 | 268.01 MiB | `418a663437f14f07cf9e1788002aad4afaf43d8e1f9b61668609543eefedbc45` |
+
+`strata-nemochonk.exe` grew from 18.60 MiB at 0.1.96 to 42.2 MiB because upstream 0.2.48 compiles in
+the CPU vision encoder (`ncsy_vision_cpu`); this is not a regression.
+
+### Installation
+
+Unzip the component archive from the Release into `%LOCALAPPDATA%\Strata\components` (the archive
+already contains the `components\` prefix). Unsigned manifests load on a clean client without a trust
+step. Check resolution with Control:
+
+```python
+import strata_control.engine_component as ec
+import strata_control.shape_engine as se
+print(ec.resolve(component_id="strata-engine", backend="sycl", target="windows-x86_64", full=False))
+for shape in ("q4_lite", "dsv41", "nemochonk"):
+    print(shape, se.find(shape, backend="sycl", full=True).version)
+```
+
+## Upstream 0.2.45–0.2.48: what changed and compatibility
+
+- **SYCL NemoChonk**: upstream `94a90e46c` adds vision (`--vision PACK --vision-mode cpu`, `e.vis`,
+  `img_rows`, static library `ncsy_vision_cpu`); `1e8bf5f73` fixes the Windows icx CPUID link. Also
+  DMTP5 / MTP scheduling updates, solo-decode DMTP-5 enabled by default under `--parallel`
+  (`NCSY_SOLO_MTP=0` to disable), BMG pinned expert grouping and hybrid CPU+GPU short prefill.
+  TP=2 (`71430ea67`) does not apply to this single-GPU machine.
+- **SYCL main engine**: B70 / B70 KQP, TP=2, continuous batching, `bm_default` decode controls; the
+  Windows pageable-host-fault check was inlined as `intel_gpu_gen(...) == Battlemage`, semantically
+  equivalent to this branch's `intel_gpu_pageable_host_faults()`.
+- **dsv41 (DeepSeek-V4.1)**: Xe2 Wave-4 prompt MoE, Q5_K verify GEMM, fused LM head (`1299b48b6`),
+  plus `DS4_STREAM=1` CPU/PCIe probing before VRAM reduction, unused landing-slot reclamation
+  (`02a2bc703`) and image-conversation preservation (`39ba2b510`).
+- **Control and packaging**: Control is now 0.1.100.
+  `terminal/strata_control/nemochonk_family.py` pins `chat_template.jinja` to `(3117, e4e23e1b…)`.
+  The local Chinese-instruction template is `(3321, 430c430a…)`, so the pin conflicts: a Control
+  install overwrites `control/data/nemochonk-chat_template.jinja` and needs manual restoration (or a
+  local pin change). Upstream files were **not** modified here; decide per deployment.
+
+## Local port and optimisations: kept, adapted, dropped
+
+### Kept and replayed
+
+| Area | Change | Rationale |
 | --- | --- | --- |
-| Component id | `strata-q4-lite` (`shape: q4_lite`) | `strata-engine`, `strata-inkling` |
-| Entry point | `strata.exe` | `strata.exe`, `strata-inkling.exe` |
-| Beside it | `strata-device.exe`, `strata-vision.exe` | see the 0.1.74 release |
-| Target | `bmg-g21` AOT | `bmg-g21` AOT / `spir64` JIT |
-| Manifest files | 37 | 37 / 29 |
-| Size on disk | 566.91 MiB | 526.13 / 232.70 MiB |
-| Signature | none | none |
-| Zip asset | `strata-q4-lite-0.1.83-windows-x86_64-sycl.zip` (191.8 MB) | `*-0.1.74-*` assets |
+| Windows SYCL build | `engine/sycl/CMakeLists.txt`: MSVC `MultiThreadedDLL`, `NOMINMAX` / `WIN32_LEAN_AND_MEAN` / `_CRT_SECURE_NO_WARNINGS`, `/clang:-ffp-contract=off` on `s2_expert_grouped.dp.cpp`, `/Qmkl=sequential`, UTF-8 manifest, `strata-device` target; `engine/sycl/src/core/device_info_main.cpp` | Upstream remains Linux-centric; required for oneAPI 2026.2 + MSVC / clang-cl on this machine |
+| Quant and scheduling | `pow2i` static table in `engine/src/quant/internal.hpp`; `sycl_doorbell.hpp` raises the B580 host-wait bound to 2,000,000 reads when `host_waits \|\| long_drafts`; `intel_gpu_pageable_host_faults()` in `sycl_queue.hpp` | Avoids icx 2026.1 `ldexpf` link failure; prevents discarding decode windows while the CPU pool serves experts/MTP drafts (upstream lacks the `host_waits` branch); pageable-host-fault helper kept as reusable (upstream inlined the equivalent condition) |
+| Prefill memory and chunking | `prefill.hpp`/`prefill.cpp`: `lead_in_region`, `ple_emb_in_region`, `stream_all_on`, `ring_floor_slots`; both chunk scans in `generate.cpp`; `STRATA_PREFILL_SCAN_DBG` | Shares the attention/MoE region for `m.emb`/`m.gated`/`m.ple_emb` and prices scans by actual ring slots so 20480-token chunks are selected; no regression measured |
+| NemoChonk local features | `--look-only` / `mtp_look_init` (zero-VRAM LOOK-only drafting, scheme C), `NCSY_MTP_CPU_VERIFY` (CPU pool in MTP verify, scheme B), `--vision-test` | Still absent upstream at 0.2.48; replayed across `ncsy_engine`, `ncsy_mtp`, `ncsy_moe`, `ncsy_serve`, `ncsy_main` and compile-verified |
+| Packaging | `libimalloc*` and `tbb*.dll` in `tools/packaging/lib_notices.py` | Runtime dependencies on this machine need notice coverage |
 
-Extract the zip into `%LOCALAPPDATA%\Strata\components`; it already contains the
-`components\shapes\q4_lite\engine\0.1.83-windows-x86_64-sycl\` path. The manifest is unsigned, and
-unsigned components load without a trust step. `q4_lite` is the build-time `-Geometry q4_lite` geometry
-Qwen4 needs; it enables `STRATA_KV_FP8` and `STRATA_WITH_LOOP` and lives beside the default engine
-instead of replacing it.
+### Dropped / superseded by upstream
 
-### 0.1.83 source changes
+- Local `ncx_vision_cpu.cpp` icx CPUID fix → absorbed upstream in `1e8bf5f73`.
+- Local SYCL vision implementation (`ncsy/CMakeLists.txt` direct sources, `ServeOpts.vis` in
+  `ncsy_serve.hpp`, `--vision` CPU loading and `e.vis` plumbing in `ncsy_main.cpp`) → replaced by
+  upstream `94a90e46c` (`--vision` / `e.vis` / `img_rows` / `ncsy_vision_cpu`).
+- The local Chinese chat template and `nemochonk_dialect.py` pin live in `terminal/`, outside this
+  engine-subtree repository; keep the Control pin conflict above in mind.
 
-Three files on top of the Windows port (`engine/sycl/src/prefill/prefill.cpp`,
-`engine/include/strata/prefill/prefill.hpp`, `engine/sycl/src/program/generate.cpp`, +119/-38):
+## AOT is required
 
-- **Lead-in reuse.** `m.emb` and `m.gated` sit at the start of the attention/MoE shared region instead
-  of borrowing cache slots, saving `T*(D+N)*4` bytes per chunk: 40 KiB/token, about 200 cache slots at
-  19K tokens.
-- **PLE reuse.** `m.ple_emb` rows and the PLE block scratch share the same region (rows first), saving
-  another `T*N*4` bytes (8 KiB/token).
-- **Auto chunk scan.** `Prefill::ring_floor_slots(chunk, cap)` charges only the ring slots `ring_slots()`
-  actually uses (STAGE when stream-all is off, the explicit `STRATA_PREFILL_RING` count otherwise);
-  `generate.cpp` uses it in `plan_lend` and `pf_parts`. With a 96-slot stream-all ring the scan selects
-  a 20480-token chunk on the q4_lite pack where 0.1.74 stopped at 16384/8 slots.
+Upstream `docs/INTEL_ARC.md` states that Windows `q4_lite` components are AOT-built with no SPIR-V
+fallback. A non-AOT 0.1.100 `q4_lite` build measured **9.4%–21.7% slower** prefill on long prompts
+(mid24k 1464.7 vs 1616.0, long 1197.2 vs 1347.6, huge 1617.2 vs 2064.8 tok/s); engine logs show
+`qsa select` rising from 57–289 ms to 281–1835 ms and the PLE host stage from 2–10 ms to 554–561 ms.
+`scripts/build-sycl-windows.ps1` therefore defaults `-Aot` to `bmg-g21` (pass `-Aot ""` for JIT); the
+dsv41 and nemochonk scripts already defaulted to AOT.
 
-Recommended environment for the Qwen4 profile (see `settings/qwen4-b580-q6kxl-512k.json`):
-`STRATA_PREFILL_STREAM_ALL=1`, `STRATA_PREFILL_RING=96`, `STRATA_PREFILL_STREAM_MIN=8192`,
-`STRATA_PREFILL_LEND_PCT=94`, `STRATA_SELECT_XMX=1`, `STRATA_PRIVATE_MTP_Q8_SOA=0`, with
-`--prefill auto:32768`.
-
-## Qwen4-35B-A3B on Arc B580: measured settings
-
-One machine, stated so the numbers are not read as a general claim:
-
-| | |
-| --- | --- |
-| CPU | i7-10700K (8C16T, AVX2, no VNNI), DDR4-2400 dual channel, 64 GiB |
-| GPU | Intel Arc B580, 11.597 GiB VRAM (BMG-G21) |
-| Model | Qwen4-35B-A3B **UD-IQ4_XS** (`q4_lite` geometry, int8 KV) |
-| Engine | 0.1.74 `bmg-g21` AOT, MTP draft layer from `blk.40` of shard 1 |
-
-The desktop client refuses Qwen4 on a SYCL backend (`Qwen4-35B-A3B is not offered on Intel Arc cards in
-this release`) and its downloader offers only three quantisations, so this profile is launched manually
-through the OpenAI-compatible server with `component:strata-q4-lite`. The workable template is in
-[`settings/qwen4-b580-iq4xs.json`](settings/qwen4-b580-iq4xs.json); paths must be changed to your own
-model directory. The MTP draft layer is extracted from the already downloaded shard 1 (`blk.40.*`, Q5_K
-native), so it costs no extra download.
-
-The final parameters, and why each is there:
-
-| Parameter | Value | Reason |
-| --- | --- | --- |
-| `STRATA_UNBUFFERED_LOAD` | `1` | 18.6 GiB of GGUF in the OS file cache plus a 16.25 GiB locked arena starved the WDDM budget: 5.29 GiB free / 3013 expert-cache slots. Unbuffered loading gives 6.69 GiB / ~3890 slots, stably. Load takes ~2 s longer. |
-| `--prefill` | `auto:16384` | Up from 4096. Large chunks amortise per-chunk cost: 19k prompt 917 → 1330 tok/s; 96k reaches 1453. No effect below one chunk. |
-| `--spec` / `--spec-min-p` | `3` / `0.3` | MTP window fills (draft 202 → 260); decode 64 → 68 tok/s. `--spec 5` was worse. |
-| `--lookup-chain` | `2` | Prompt-lookup after the MTP draft; small but positive, no side effects. |
-| `--kv` / `--kv-resident` | `int8` / `16384` | KV already hits VRAM 88–99%; larger residency and `--kv-grow` did not help. |
-| `--vram-reserve-mib` | `512` | Lower values trigger `VRAM LOW: requests may stall`. |
-| `--max-context` | `172032` | Streaming KV; shrinking context does not free meaningful VRAM. |
-| `--mtp` | local `mtp-rt` | 2.33 tokens per verify window, 1.99 output tokens per window. |
-
-Other settings were measured and rejected: `--stream-experts` (decode −22~−30%, PCIe 5.8 GB/s cannot
-feed the experts), `--pool-workers 15` (−30%, SMT siblings fight for bandwidth), `--mtp-q4 all`,
-`--kv k8v4`, `--max-context 131072`, `--kv-resident 40960`, `--prefill 2048`,
-`--vram-reserve-mib 256/384/448`, `STRATA_HOST_CORE=15`, `STRATA_VERIFY_PIPE`, `STRATA_MTP_PRIORITY`,
-`STRATA_PF_XMX` and `STRATA_PREFILL_MMQ=0`. Removing `--vision` changes nothing: the vision reader is a
-separate process.
-
-### Results
-
-| Scenario | Before | After |
-| --- | --- | --- |
-| Expert cache | 3013 slots / 5.29 GiB / 84% hit | **3875–3893 slots / 6.65 GiB / 92% hit** |
-| 2.4k prompt prefill | 447 | 448 tok/s |
-| 19k prompt prefill | 917 | **1330 tok/s** (14.5 s) |
-| 96k prompt prefill | — | **1453 tok/s** (66 s) |
-| Short prompt, 320 token decode | 64.4 | **68.8 tok/s** |
-| Multi-turn, 3.5k context | — | **65–74 tok/s** from turn 2 (checkpoint reused; only 58–95 new tokens read) |
-| 96k context decode | — | 33.3 tok/s |
-
-Reference (llama-server, UD-IQ4_NL, 168k context): **220+ tok/s prefill and 22+ tok/s decode**. On the
-same machine Strata measures **6.0×–6.6× prefill and 3.0×–3.4× decode**. These are single-session
-numbers from one machine, not a general benchmark. The 96k decode drop is QSA attention's O(n) cost, not
-a configuration issue.
-
-A decode window accounts for 36.06 ms: verify 26.89 (GPU wait 14.25 + host 9.68, of which CPU experts
-9.26) + commit 0.24 + draft 3.69 + 5.24 ms unaccounted. Further single-session tuning is inside the
-±3% noise floor; the next gains would need batch concurrency or a VNNI / higher-bandwidth platform.
-Full A/B log: [`AB-TUNING-qwen4.md`](AB-TUNING-qwen4.md).
-
-## 0.1.83 vs 0.1.74.2 A/B: qwen4-35b-q6_k_xl, 512K profile
-
-Machine: i7-10700K (8C16T, AVX2), 64 GiB DDR4-2400, Intel Arc B580 11.597 GiB, oneAPI 2026.2,
-`bmg-g21` AOT. Model: Qwen4-35B-A3B UD-Q6_K_XL (`trunk40`) + engram Q8_0 PLE, int8 KV,
-`--max-context 524288`, `--kv-resident 20480`, `--spec 3 --spec-min-p 0.3`, `--lookup-chain 2`,
-MTP draft layer `mtp-rt` (shard 1 `blk.40`).
-
-- **Baseline** — stock 0.1.74.2 engine, original settings: `--prefill auto:16384`, no
-  stream-all/ring/XMX env. It selected a 16384-token chunk with an 8-slot ring and borrowed 2053
-  cache slots (4.93 GiB); expert cache 2330 slots.
-- **New** — 0.1.83 engine, env above, `--prefill auto:32768`. It selected a 20480-token chunk with a
-  96-slot ring and borrowed 2176 cache slots (5.23 GiB); expert cache 2332 slots. The 19,281-token
-  prompt is one chunk; stream-all staging overlaps the prompt expert copies with compute, and
-  `STRATA_SELECT_XMX=1` moved QSA select from the warp kernel (668 ms) to the XMX path (358 ms).
-
-Fresh service start for each engine, same prompt suite, one run per case:
-
-| Case | prompt tokens | 0.1.74.2 prefill | 0.1.83 prefill | prefill change | 0.1.74.2 decode | 0.1.83 decode |
-| --- | --- | --- | --- | --- | --- | --- |
-| 24k context (`mid24k`) | 19,281 | 1,200.8 tok/s (16.06 s) | **1,568.5 tok/s** (12.29 s) | **+30.6%** | 32.3 | 26.7 |
-| Medium (~3k) | 2,481 | 544.8 tok/s | **562.2 tok/s** | +3.2% | 43.6 | 40.4 |
-| Short | 89 | 42.0 tok/s | 38.0 tok/s | -9.5% | 47.4 | 38.7 |
-| Long (~30k) | 24,081 | 1,333.9 tok/s | **1,437.4 tok/s** | +7.8% | 39.2 | 32.8 |
-| Huge (~96k raw)* | 79,697 / 75,601 | 1,388.5 tok/s | **1,537.6 tok/s** | +10.7% | 43.8 | 40.0 |
-
-\* The huge case follows the long case and shares its prefix in KV. The 0.1.83 profile reused 20,480
-tokens of prefix instead of 16,384, so the reported processed prompt is 75,601 tokens rather than
-79,697; the processed-token rate is the comparable figure. Decode is single-run and sensitive to draft
-acceptance (24k case: draft accepted 19/11 for 0.1.83 vs 47/31 for 0.1.74.2; cache hit 80.7% vs 82.9%)
-and was measured with the 0.1.83 default B60 Q8 SoA cache enabled. That new default slows draft
-acceptance on this profile; adding `STRATA_PRIVATE_MTP_Q8_SOA=0` restores short/medium/generation
-decode to 40–48 tok/s and keeps the 19,281-token prefill at 1,602.6 tok/s (mid24k decode 36.7).
-Full tuning notes: [`AB-TUNING-0183.md`](AB-TUNING-0183.md).
-
-0.1.83 19K prompt GPU timeline (10.49 s, host staging 9.92 s, `STRATA_PREFILL_TIMING=1`): gemm gate/up
-1.99 s, gemm down 1.10 s, GDN 2.56 s (recurrence 0.87), QSA 1.87 s (projections 0.60, select 0.36,
-attention 0.92), dequant/staging 1.02 s, HC read 0.89 s, combine 0.38 s, host grouping 0.31 s,
-gather 0.14 s, PLE 0.05 s.
-
-## Decode regression fix: B60 Q8_0 SoA cache
-
-0.1.83 upstream added a Battlemage-only Q8_0 SoA cache (`b60_mtp_q8_cache_requested()` in
-`engine/sycl/include/b60_mtp_q8_cache.hpp`). With `STRATA_PRIVATE_MTP_Q8_SOA` unset it returns true
-for any geometry whose `n_embd != 2560`, so `q4_lite` (N=2048) enables it by default for MTP and
-trunk dense Q8 projections (`B60_DENSE_Q8_CACHE matrices=250 repacked_bytes=1492910080 extra_vram=0`
-at startup). On this profile it lowers draft acceptance (short drafts 144–152 -> 65–98, gen 245 ->
-122) and decode throughput by ~20–30%; the prefill changes above do not touch the decode path.
-
-Add `STRATA_PRIVATE_MTP_Q8_SOA=0` to disable it (already in the recommended environment above and in
-`settings/qwen4-b580-q6kxl-512k.json`): short/medium/generation decode returns to 40–48 tok/s
-(versus 34–40 with it enabled; 0.1.74.2 stock measured 44–55), and the 19,281-token prefill stays
-1,602.6 tok/s (mid24k decode 36.7 vs 26.7). `STRATA_SYCL_DENSE_Q8=0` alone had little effect; the
-SoA path is the cause. Full table: [`AB-TUNING-0183.md`](AB-TUNING-0183.md). The engine binary and
-component zip are unchanged; only the profile config sets the variable.
-
-## Build
+## Building
 
 Requirements: Visual Studio 2022 (C++ desktop workload), Windows SDK, Intel oneAPI 2026.2 (DPC++ and
 oneMKL), CMake 3.24+, Ninja.
 
 ```powershell
-# default engine, AOT for Arc B580 / B570 / Pro B60
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-sycl-windows.ps1 -Geometry default -Aot bmg-g21
+# All four engines (default geometry / q4_lite / dsv41 / nemochonk), all bmg-g21 AOT by default
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-sycl-windows.ps1 -Geometry default -BuildDir build-0.1.100-main -Jobs 8
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-sycl-windows.ps1 -Geometry q4_lite -BuildDir build-0.1.100-q4lite -Jobs 8
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-dsv41-sycl-windows.ps1 -BuildDir build-0.1.100-dsv41 -Jobs 8
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-nemochonk-sycl-windows.ps1 -BuildDir build-0.1.100-nemochonk -Jobs 8
 
-# q4_lite geometry, for the Qwen4 profile above
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-sycl-windows.ps1 -Geometry q4_lite -Aot bmg-g21
-
-# vision reader and Inkling engine
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-vision-sycl-windows.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-inkling-windows.ps1
+# Vision tool
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-vision-sycl-windows.ps1 -BuildDir build-0.1.100-vision -Jobs 4
 ```
 
-The scripts set `INCLUDE`/`LIB`/`PATH` themselves instead of calling `setvars.bat` or `vcvars64.bat`,
-because those shell out to `reg.exe` and produce an incomplete `INCLUDE` when registry access is blocked
-by policy. `-OneApiVersion`, `-BuildDir` and `-Jobs` are available. `scripts/package-engine-0174.ps1`
-reproduces the three packaged components; it copies the load-by-name runtime DLLs (`sycl-jit.dll`,
-`umf.dll`, `ur_adapter_level_zero*.dll`, `ur_loader_shared.dll`, `libhwloc-15.dll`) that
-`package_engine.py` cannot find through the import table.
+The scripts set `INCLUDE`/`LIB`/`PATH` themselves rather than calling `setvars.bat` / `vcvars64.bat`.
+Packaging is done with `scripts/package-01100.py` (main / q4_lite / dsv41) and
+`scripts/package-nemochonk-01100.py`, producing the four components under `deliver/0.1.100-components`
+and verifying manifests plus binary dependencies.
 
-## Known limits
+## A/B summary (0.1.100 vs 0.1.93)
 
-- **Windows only.** The port compiles elsewhere only by accident; nothing here was tested on Linux.
-- **Unsigned components.** Works on a clean client, but a feed or distribution that requires a trusted
-  signature needs the upstream key, which this branch does not have.
-- **The client blocks Qwen4 on SYCL.** Use the manual JSON profile above; switching quantisation does not
-  lift the block (the client recognises only UD-Q4_K_XL, UD-IQ4_XS and UD-IQ3_XXS).
-- **Inkling needs `patches/control`** with a client that assumes no native Windows Inkling engine.
-  Re-apply the patch after a Control update.
-- **AOT is built for `bmg-g21` only** in the 0.1.83 q4_lite asset. Other Arc parts need a different AOT
-  target or the JIT build; the 0.1.74 assets in the previous release stay as published.
-- **Vision was exercised on its own**, not through an end-to-end client image conversation.
-- **The numbers come from one machine and one model.** They are not a general benchmark.
+All numbers are script-generated; see [`AB-RELEASE-0100.md`](AB-RELEASE-0100.md) for the full log.
+Platform: i7-10700K (8C16T, AVX2), 64 GiB DDR4-2400, Intel Arc B580 11.597 GiB, oneAPI 2026.2,
+`bmg-g21` AOT.
+
+### Qwen4-35B-A3B (UD-Q6_K_XL, `strata-q4-lite`)
+
+Two-run average, tok/s:
+
+| Case | 0.1.93 prefill | 0.1.100 prefill | Delta | 0.1.93 decode | 0.1.100 decode | Delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| short (89) | 31.9 | 32.0 | +0.3% | 31.9 | 32.9 | +3.3% |
+| medium (2481) | 567.4 | 566.5 | -0.2% | 31.8 | 33.6 | +5.8% |
+| mid24k (19281) | 1616.0 | 1647.9 | +2.0% | 34.0 | 38.5 | +13.2% |
+| long (7441 / 6673) | 1347.6 | 1297.7 | -3.7% | 36.6 | 34.3 | -6.1% |
+| huge (79441 / 78673) | 2064.8 | 2038.2 | -1.3% | 34.0 | 36.8 | +8.2% |
+
+Overall flat to slightly better; 0.1.96 vs 0.1.100 is also flat, so v0.2.48 brings neither extra gain
+nor regression for Qwen4 on the B580.
+
+### DeepSeek-V4.1-Flash-1214 (`strata-dsv41`, IQ1_S)
+
+Two-run average, pure-compute engine-log figures, tok/s:
+
+| Metric | 0.1.93 | 0.1.100 | Delta |
+| --- | ---: | ---: | ---: |
+| prompt 50 prefill | 11.65 | 19.85 | **+70.4%** |
+| prompt 50 decode | 8.73 | 11.55 | **+32.2%** |
+| prompt 3532 prefill | 111.25 | 113.85 | +2.3% (flat) |
+| prompt 3532 decode | 8.10 | 10.11 | **+24.8%** |
+
+Decode improves about 25–32%, short-prompt prefill improves markedly, and long-prompt prefill is flat,
+consistent with upstream's 0.2.48 dsv41 SYCL work. Upgrade recommended.
+
+## Known limitations
+
+- **Windows only**: tuned for oneAPI 2026.2 + MSVC / clang-cl; not tested on other platforms.
+- **Unsigned components**: they load on a clean client; signed distribution would require upstream keys.
+- **Control template pin conflict**: see the compatibility section; upstream files were not changed.
+- **Only four engines built for 0.1.100**: main (Qwen3.8 / Swift) and nemochonk were compile- and
+  docs-verified only, without A/B runs. Scripts in `scripts/ab/` contain local absolute paths and API
+  key file paths that must be adapted.
+- **Single-machine numbers**: not a general benchmark.
+
+## Earlier releases
+
+- `v0.1.83-windows-x86_64-sycl`: q4_lite 0.1.83, including the B60 Q8 SoA cache override
+  (`AB-TUNING-0183.md`).
+- `v0.1.74-windows-x86_64-sycl`: main / q4_lite / inkling 0.1.74 (`AB-TUNING-qwen4.md`).
+- See the Releases page for older artifacts.
 
 ## License
 
-MIT. `LICENSE` keeps upstream's copyright notice unchanged and adds one line for this branch's port;
-`NOTICE` records the baseline commit. "Strata" and the upstream code are copyright Niko1221 and the
-Strata contributors. Bundled third-party components carry their own licenses under `engine/third_party/`.
+MIT. `LICENSE` preserves upstream's copyright notice and adds one line for this branch's port; `NOTICE`
+records the baseline and scope of the port. "Strata" and the upstream code are copyright Niko1221 and
+the Strata contributors. Third-party components under `engine/third_party/` carry their own licenses.

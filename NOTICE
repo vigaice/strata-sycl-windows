@@ -4,16 +4,26 @@ strata-sycl-windows
 This repository contains a derived work of Strata.
 
 Upstream:  https://github.com/Niko1221/Strata
-Baseline:  4f07a6b1821d (2026-12-16, Control 0.2.33 / Engine 0.1.83)
+Baseline:  0ad1f3d24 (2027-01-01, v0.2.48 / Control 0.1.100 / Engine 0.1.100)
+           synced from 464a7bde8 (v0.2.44 / Engine 0.1.96)
 Copyright: 2026 Niko1221 and the Strata contributors
 
 The engine sources and the packaging tools are upstream's, with this branch's
-Windows port marked STRATA_WINDOWS_PATCH and the q4_lite prefill memory/auto-chunk
-change described in README.md (engine/sycl/src/prefill/prefill.cpp,
-engine/include/strata/prefill/prefill.hpp, engine/sycl/src/program/generate.cpp).
+Windows port marked STRATA_WINDOWS_PATCH and the local optimisations described in
+README.md:
+
+- q4_lite prefill memory / auto-chunk change (engine/sycl/src/prefill/prefill.cpp,
+  engine/include/strata/prefill/prefill.hpp, engine/sycl/src/program/generate.cpp);
+- NemoChonk SYCL LOOK-only drafting (--look-only), CPU-pool MTP verify
+  (NCSY_MTP_CPU_VERIFY) and --vision-test (engine/src/nemochonk/sycl/ncsy/);
+- strata-device helper (engine/sycl/src/core/device_info_main.cpp) and the Windows
+  build / packaging scripts under scripts/.
+
+Local patches superseded by upstream 0.2.48 (ncx_vision_cpu.cpp CPUID fix and the
+local SYCL vision implementation) were dropped during the sync.
 
 Port copyright: 2026 vigaice and the strata-sycl-windows contributors.
-The port and the q4_lite prefill change are released under the same MIT terms as
+The port and the local optimisations are released under the same MIT terms as
 upstream. LICENSE carries both copyright notices: upstream's, unchanged, and one
 line for this branch. The MIT template that GitHub writes when a repository is
 created held only the second, so it was replaced; it survives in the first commit,
