@@ -599,7 +599,9 @@ void Engine::load(const Opts& op) {
     if (const char* e = std::getenv("NCSY_HEAT_HALF")) heat_half = std::max(16.0, std::atof(e));
     if (const char* e = std::getenv("NCSY_PROMO_STEP")) promo_step = std::max(0, std::min(static_cast<int>(kPromoPin), std::atoi(e)));
     if (const char* e = std::getenv("NCSY_PROMO_BULK")) promo_bulk = std::max(0, std::atoi(e));
-    if (!o.dmtp5.empty()) {
+    if (o.look_only && o.dmtp5.empty()) {
+        mtp_load(*this, "");
+    } else if (!o.dmtp5.empty()) {
         bool mtp_ok = false;
         std::string mtp_err;
         try {
@@ -2221,7 +2223,7 @@ void Engine::gdp_layer(int lid, int Tn) {
             }
             tick("gdp_scan", tt); tt = now_s();
         } else {
-            const bool rec = record_hist && mtp.rb_ready && Tn <= MtpState::HIST_SLOTS;
+            const bool rec = record_hist && mtp.rb_ready && !mtp.look_only && Tn <= MtpState::HIST_SLOTS;
             if (rec) {
                 if (wc.code == C_F32) gdp_conv_hist_f32(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const float*>(wc.dev), co, Tn, 16896);
                 else gdp_conv_hist(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const uint16_t*>(wc.dev), co, Tn, 16896);
@@ -3041,7 +3043,7 @@ void Engine::run_readout_logits(int n, int nlog) {
 }
 
 bool Engine::prefill_chunk_graphed(const int32_t* ids, int n) {
-    const bool rec = record_hist && mtp.loaded && n <= MtpState::HIST_SLOTS;
+    const bool rec = record_hist && mtp.loaded && !mtp.look_only && n <= MtpState::HIST_SLOTS;
     const int sidx = (n - 1) * 2 + (rec ? 1 : 0);
     auto& sl = tgraphs->slots[sidx];
 

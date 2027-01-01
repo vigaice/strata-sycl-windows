@@ -36,6 +36,7 @@ struct MtpState {
     static constexpr uint32_t LOOK_MASK = 65535u;  // 64K-entry cleanroom 3-gram history table
 
     bool loaded = false;
+    bool look_only = false;   // local port: zero-VRAM 4-gram history drafting without a DMTP-5 pack
     bool graph_on = true;
     bool look_on = true;
     int hot_experts = 64;
@@ -173,6 +174,7 @@ struct MtpState {
     ~MtpState();
 };
 
+bool mtp_look_init(Engine& E);
 bool mtp_load(Engine& E, const std::string& dmtp5_path);
 bool mtp_init_rollback(Engine& E);
 void mtp_refresh_rollback_slots(Engine& E);

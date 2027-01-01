@@ -52,6 +52,16 @@ void Engine::stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& 
     if (o.prof) { prof.t["stage_host"] += now_s() - t0; prof.n["stage_host"] += 1; }
 }
 
+// Local B580 port: let the concurrent AVX2 CPU expert pool also serve Tn=2..4 speculative verify
+// (up to NCSY_MTP_CPU_VERIFY jobs, default 32, 0 disables). Plain Tn=1 keeps its 10-job cap.
+static inline int mtp_cpu_verify_cap() {
+    static const int cap = []() {
+        const char* v = std::getenv("NCSY_MTP_CPU_VERIFY");
+        return v ? std::max(0, std::min(static_cast<int>(CpuMoePool::MAX_JOBS), std::atoi(v))) : CpuMoePool::MAX_JOBS;
+    }();
+    return cap;
+}
+
 // Early ShortcutMoE phase 1 (called BEFORE mixer in run_block when Tn=1..8 && cpu_moe_on):
 // Routes from pre-mixer xsc and initiates async D2H of idx + zin with ZERO q.wait() so GPU immediately runs mixer!
 void Engine::moe_early_start(int lid, int Tn) {
@@ -63,7 +73,9 @@ void Engine::moe_early_start(int lid, int Tn) {
     { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xsc, zin, Tn); }
     // Issue #12329: always copy zin_h when Tn == 1 OR Tn >= 7 with non-resident experts so overflow CPU fallback
     // never reads stale zin_h, and retain both D2H events so moe_early_finish synchronizes both transfers.
-    if (Tn == 1 || (Tn >= 7 && n_resident < static_cast<int>(ents.size()))) {
+    // Local port: Tn=2..4 with the CPU pool serving MTP verify also needs zin_h (CPU expert compute reads it).
+    const bool need_zin_h = cpu_moe_on && Tn <= 4 && mtp_cpu_verify_cap() > 0;
+    if (Tn == 1 || need_zin_h || (Tn >= 7 && n_resident < static_cast<int>(ents.size()))) {
         early_moe.ev_idx = q.memcpy(idx_h, idx_d, static_cast<size_t>(Tn) * 10 * sizeof(int32_t));
         early_moe.ev_route = q.memcpy(zin_h, zin, static_cast<size_t>(Tn) * 768 * sizeof(float));
         early_moe.has_ev_idx = true;
@@ -115,7 +127,7 @@ void Engine::moe_early_finish(int lid, int Tn) {
     static const int stage_pinned = std::getenv("NCSY_STAGE_PINNED") ? std::atoi(std::getenv("NCSY_STAGE_PINNED")) : 1;
 #endif
     const int eff_stage_pinned = (is_gguf && !exp_host_soa) ? 1 : stage_pinned;
-    const int cpu_cap = (Tn == 1) ? 10 : 0;
+    const int cpu_cap = (Tn == 1) ? 10 : ((Tn <= 4 && cpu_moe_on) ? mtp_cpu_verify_cap() : 0);
     for (int p = 0; p < ntot; ++p) {
         const int eid = idx_h[p];
         if (eid < 0 || eid >= 512) {
@@ -136,7 +148,7 @@ void Engine::moe_early_finish(int lid, int Tn) {
             // Tier 1 staged via qc.memcpy() DMA into 2-bank ping-pong scratch[] (or CPU AVX2 on Tn==1)
             record_miss_expert(ei);
             ++n_miss;
-            if (Tn == 1 && eff_stage_pinned == 1 && nm_cpu < cpu_cap) {
+            if (Tn <= 4 && eff_stage_pinned == 1 && nm_cpu < cpu_cap) {
                 cpu_p[nm_cpu++] = p;
                 const ExpertEntry& e = ents[ei];
                 if (!is_gguf && (e.flags & 1) && e.w1_code != C_MXFP4) need_rot1[p / 10] = true;

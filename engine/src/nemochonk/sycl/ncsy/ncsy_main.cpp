@@ -7,6 +7,8 @@
 #include "ncsy_xmx_i8.hpp"
 #include "ncsy_serve.hpp"
 #include "../../ncx/ncx_pack.hpp"
+#include "../../ncx/ncx_vision.hpp"
+#include "../../ncx/ncx_vision_cpu.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1024,6 +1026,37 @@ static int cmd_info(const std::string& model, bool kv) {
     return 0;
 }
 
+// --vision-test VISIONPACK IMAGE: run the CPU Pixtral encoder on one picture without loading the model (grid, tokens, time, range)
+static int cmd_vision_test(const std::string& pack, const std::string& image) {
+    ncx::Pack vpk;
+    std::string err;
+    if (!vpk.open(pack, err)) { std::fprintf(stderr, "vision-test: %s\n", err.c_str()); return 1; }
+    if (!vpk.find("vision_encoder.patch_conv.weight")) { std::fprintf(stderr, "vision-test: not a Vision pack: %s\n", pack.c_str()); return 1; }
+    ncxv::CpuVision vis;
+    vis.round_bf16 = false;  // fp32 activations: the CUDA/HIP engines' default
+    const double t0 = now_s();
+    if (!vis.load(vpk, err)) { std::fprintf(stderr, "vision-test: load: %s\n", err.c_str()); return 1; }
+    const double tload = now_s() - t0;
+    std::vector<float> chw;
+    int h = 0, w = 0;
+    if (!ncx_load_image_rgb(image, 0, 0, chw, &h, &w)) { std::fprintf(stderr, "vision-test: cannot read image %s\n", image.c_str()); return 1; }
+    std::vector<uint16_t> out;
+    double ms[4] = {0, 0, 0, 0};
+    if (!vis.encode(chw.data(), h, w, out, ms, err)) { std::fprintf(stderr, "vision-test: encode: %s\n", err.c_str()); return 1; }
+    const int gh = h / 28, gw = w / 28;
+    double mn = 1e30, mx = -1e30;
+    size_t bad = 0;
+    for (uint16_t b : out) {
+        const uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        if (std::isfinite(f)) { if (f < mn) mn = f; if (f > mx) mx = f; } else ++bad;
+    }
+    std::printf("vision-test: image %dx%d -> grid %dx%d = %d tokens, out %zu rows, range [%.4f, %.4f], non-finite %zu; load %.2fs, encode %.0f ms (patch %.0f, layers %.0f, merger %.0f), ram %.2f GiB\n",
+                h, w, gh, gw, gh * gw, out.size() / 3072, mn, mx, bad, tload, ms[3], ms[0], ms[1], ms[2], vis.ram_bytes() / 1073741824.0);
+    return (bad == 0 && out.size() == static_cast<size_t>(gh) * gw * 3072) ? 0 : 1;
+}
+
 static std::string auto_find_dmtp5(const std::string& model_path) {
     if (model_path.empty()) return {};
     const size_t pos = model_path.find_last_of("/\\");
@@ -1049,6 +1082,7 @@ static void print_help() {
         "  --no-kv-grow          Disable elastic VRAM DSA KV (allocate full --ctx eagerly)\n"
         "  --dmtp5 PACK          Path to DMTP-5 drafter pack (auto-detected if beside model)\n"
         "  --spec 0|1            Enable/disable speculative drafting (default: 1 when drafter found)\n"
+        "  --look-only           Zero-VRAM LOOK-only speculative drafting (no DMTP-5 pack, implies --spec 1)\n"
         "  --mtp-depth N         Chained MTP depth 1..3\n"
         "  --dcut F              MTP chaining confidence threshold\n"
         "  --vram-gib X          Total VRAM cap in GiB (0 = whole card)\n"
@@ -1061,6 +1095,7 @@ static void print_help() {
         "  --version / -v        Print version\n"
         "  --help / -h           Show this help\n"
         "Diagnostics:\n"
+        "  --vision-test PACK IMAGE  Run the CPU Pixtral vision encoder on one picture (no model load)\n"
         "  --spills              Audit .ze_info register spill bytes for every compiled kernel\n"
         "  --selftest-iq         Test all GGUF SOA-16 / R4_SOA16 kernels vs CPU reference\n"
         "  --selftest-gemm2-jobs Test Wave-3 fused gemm2_jobs across all 8 formats + M=1/4/8 parity\n"
@@ -1111,7 +1146,8 @@ static int strata_entry(int argc, char** argv) {
         else if (a == "--max-ckpts") so.max_ckpts = std::max(1, std::atoi(nx().c_str()));
         else if (a == "--parallel") o.parallel = std::max(1, std::min(Engine::kMaxParallel, std::atoi(nx().c_str())));
         else if (a == "--dmtp5") { o.dmtp5 = nx(); o.spec = true; spec_set = true; }
-        else if (a == "--spec") { o.spec = std::atoi(nx().c_str()) != 0; spec_set = true; }
+        else if (a == "--spec") { o.spec = std::atoi(nx().c_str()) != 0; spec_set = true; if (!o.spec) o.look_only = false; }
+        else if (a == "--look-only") { o.look_only = true; o.spec = true; spec_set = true; }
         else if (a == "--vision") o.vision = nx();
         else if (a == "--vision-mode") o.vision_gpu = (nx() == "gpu");
         else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
@@ -1129,6 +1165,7 @@ static int strata_entry(int argc, char** argv) {
     if (model.empty()) { std::fprintf(stderr, "strata-nemochonk: --serve needs --model PACK\n"); return 1; }
     if (o.chunk < 64 || o.chunk > 8192) o.chunk = 2048;
     o.pack = model;
+    if (o.look_only) o.dmtp5.clear();
     if (o.dmtp5.empty() && !spec_set) {
         const std::string found = auto_find_dmtp5(o.pack);
         if (!found.empty()) { o.dmtp5 = found; o.spec = true; std::fprintf(stderr, "[ncsy] auto-detected drafter %s (DMTP-5 ON by default; pass --spec 0 to disable)\n", found.c_str()); }
@@ -1169,6 +1206,7 @@ int main(int argc, char** argv) {
     }
     for (int i = 1; i < argc; ++i) { const std::string a = argv[i]; if (a == "--help" || a == "-h") { print_help(); return 0; } }
     for (int i = 1; i < argc; ++i) { const std::string a = argv[i]; if (a == "--serve" || a == "--info" || a == "--model") return strata_entry(argc, argv); }
+    for (int i = 1; i + 2 < argc; ++i) if (std::string(argv[i]) == "--vision-test") return cmd_vision_test(argv[i + 1], argv[i + 2]);
     for (int i = 1; i + 2 < argc; ++i) if (std::string(argv[i]) == "--decode-check") return decode_check(argv[i + 1], argv[i + 2]);
     for (int i = 1; i + 3 < argc; ++i) if (std::string(argv[i]) == "--bench-i8") return bench_i8(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]));
     for (int i = 1; i + 3 < argc; ++i) if (std::string(argv[i]) == "--bench-s4") return bench_s4(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]));
@@ -1193,7 +1231,8 @@ int main(int argc, char** argv) {
         if (a == "--pack") o.pack = nx();
         else if (a == "--idx") o.idx = nx();
         else if (a == "--dmtp5") { o.dmtp5 = nx(); o.spec = true; spec_set = true; }
-        else if (a == "--spec") { o.spec = std::atoi(nx().c_str()) != 0; spec_set = true; }
+        else if (a == "--spec") { o.spec = std::atoi(nx().c_str()) != 0; spec_set = true; if (!o.spec) o.look_only = false; }
+        else if (a == "--look-only") { o.look_only = true; o.spec = true; spec_set = true; }
         else if (a == "--vision") o.vision = nx();
         else if (a == "--vision-mode") o.vision_gpu = (nx() == "gpu");
         else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
@@ -1220,6 +1259,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-decode") bench_decode = std::atoi(nx().c_str());
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
+    if (o.look_only) o.dmtp5.clear();
     if (o.dmtp5.empty() && !spec_set && !golden && !bench_prefill) {
         const std::string found = auto_find_dmtp5(o.pack);
         if (!found.empty()) { o.dmtp5 = found; o.spec = true; std::fprintf(stderr, "[ncsy] auto-detected drafter %s (DMTP-5 ON by default; pass --spec 0 to disable)\n", found.c_str()); }

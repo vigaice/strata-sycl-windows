@@ -75,7 +75,7 @@ void ckpt_save(Engine& e, Ckpt& c, bool save_mtp) {
         e.q.memcpy(b, e.gdp_S[i], kSsm * 4);
         e.q.memcpy(b + kSsm, e.gdp_prev[i], kPrev * 4);
     }
-    c.has_mtp = save_mtp && e.mtp.loaded;
+    c.has_mtp = save_mtp && e.mtp.loaded && !e.mtp.look_only;
     if (c.has_mtp) {
         c.mtp_mpos = e.mtp.mpos;
         c.mtp_mpos_lo = e.mtp.mpos_lo;
@@ -103,7 +103,7 @@ void ckpt_restore(Engine& e, const Ckpt& c) {
         e.q.memcpy(e.gdp_S[i], b, kSsm * 4);
         e.q.memcpy(e.gdp_prev[i], b + kSsm, kPrev * 4);
     }
-    if (c.has_mtp && e.mtp.loaded) {
+    if (c.has_mtp && e.mtp.loaded && !e.mtp.look_only) {
         const size_t W = static_cast<size_t>(e.mtp.W_mtp);
         e.mtp.mpos = c.mtp_mpos;
         e.mtp.mpos_lo = c.mtp_mpos_lo;
@@ -742,8 +742,9 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 }
             }
             const int first_cell = std::max(0, (n - 1) - e.mtp.W_mtp);
+            const bool pp_tail = use_spec_req && !e.mtp.look_only;
             float ro_a[3];
-            if (use_spec_req) {
+            if (pp_tail) {
                 for (int s = 0; s < 3; ++s) ro_a[s] = e.hc_read("wide_residual_readout.read_logit", s);
             }
             const bool pp_borrowed = e.pp_borrow_begin(n - reused);
@@ -756,7 +757,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 if (to4k < T) T = to4k;
                 if (o + T == n) { e.prefill_chunk(ids.data() + o, T, true, 1); e.sync(); }  // last chunk computes logits of its last row
                 else { e.prefill_chunk(ids.data() + o, T, false, 0); e.sync(); }
-                if (use_spec_req && (o + T > first_cell || o + T == n)) {
+                if (pp_tail && (o + T > first_cell || o + T == n)) {
                     wide_read_rms(e.q, e.cur, ro_a[0], ro_a[1], ro_a[2], reinterpret_cast<const float*>(e.T("norm.weight").dev), e.hfin_raw, T, e.D, 1e-5f);
                     mtp_prefill_tail(e, ids.data(), n, e.hfin_raw, o, T, mtp_have_prev);
                 }

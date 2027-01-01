@@ -189,8 +189,25 @@ void mtp_step_body(Engine& E, const float* h_in, float* h_out, MtpProxyResult* d
 
 }  // namespace
 
+// Local port: zero-VRAM LOOK-only drafter (4-gram history table, no DMTP-5 pack, no MTP device buffers).
+// Shares the exact same batched lossless verify path as DMTP-5 (T=2..8 via E.prefill_chunk).
+bool mtp_look_init(Engine& E) {
+    MtpState& m = E.mtp;
+    m.look_only = true;
+    m.look_on = std::getenv("NCSY_NO_LOOK") == nullptr;
+    if (const char* v = std::getenv("NCSY_SPEC_MARGIN")) m.margin = std::atof(v);
+    if (const char* v = std::getenv("NCSY_SPEC_PROBE")) m.mtp_probe_every = std::max(1, std::atoi(v));
+    m.look_htab.assign(MtpState::LOOK_MASK + 1, -1);
+    m.loaded = true;
+    std::fprintf(stderr, "[ncsy] LOOK-only speculative drafting enabled (zero VRAM, no DMTP-5 pack, look=%s margin=%.3f)\n",
+                 m.look_on ? "on" : "off", m.margin);
+    return true;
+}
+
 bool mtp_load(Engine& E, const std::string& dmtp5_path) {
     MtpState& m = E.mtp;
+    if (dmtp5_path.empty()) return mtp_look_init(E);
+    m.look_only = false;
     ncx::Pack pk;
     std::string err;
     if (!pk.open(dmtp5_path, err)) { std::fprintf(stderr, "[ncsy] dmtp5 open failed: %s\n", err.c_str()); return false; }
@@ -681,6 +698,7 @@ void mtp_begin_request(Engine& E, const int32_t* prompt, int n) {
         m.cal_plain_left = 0;
     }
     m.last_req_ctx = n;
+    if (m.look_only) return;
     for (int i = 0; i < MtpState::PROXY_CTX; ++i) {
         if (m.ctx_ids[static_cast<size_t>(i)] >= 0) {
             m.in_sub[static_cast<size_t>(m.ctx_ids[static_cast<size_t>(i)])] = 0;
@@ -708,6 +726,7 @@ void mtp_note_tokens(Engine& E, const int32_t* toks, int n) {
     MtpState& m = E.mtp;
     if (!m.loaded) return;
     look_append(m, toks, n);
+    if (m.look_only) return;
     for (int i = 0; i < n; ++i) {
         const int32_t tok = toks[i];
         if (tok < 0 || tok >= E.V || m.in_sub[static_cast<size_t>(tok)] != 0) continue;
@@ -722,7 +741,7 @@ void mtp_note_tokens(Engine& E, const int32_t* toks, int n) {
 
 void mtp_flush_ctx(Engine& E) {
     MtpState& m = E.mtp;
-    if (!m.loaded || m.pend_rows.empty()) return;
+    if (!m.loaded || m.look_only || m.pend_rows.empty()) return;
     const Tensor& lm = E.T("output.weight");
     const int n = static_cast<int>(std::min<size_t>(m.pend_rows.size(), MtpState::PROXY_CTX));
     std::memcpy(m.h_ctx_rows, m.pend_rows.data(), static_cast<size_t>(n) * sizeof(int32_t));
@@ -750,7 +769,7 @@ void mtp_flush_ctx(Engine& E) {
 // Fast KV-only MTP catch-up for N (token, trunk-hidden) pairs: populates 8K INT8 KV ring without running attention/MoE/head!
 void mtp_forward_batch(Engine& E, const int32_t* tok, const float* hidden, int N, bool commit) {
     MtpState& m = E.mtp;
-    if (!m.loaded || N <= 0) return;
+    if (!m.loaded || m.look_only || N <= 0) return;
     const int D = E.D;
     const Tensor& te = E.T("tok_embeddings.weight");
     int done = 0;
@@ -793,7 +812,7 @@ void mtp_forward_batch(Engine& E, const int32_t* tok, const float* hidden, int N
 // Batched tail prefill hook: called after each trunk prefill chunk; only populates MTP KV ring for the last W_mtp positions!
 void mtp_prefill_tail(Engine& E, const int32_t* prompt, int Pn, const float* h_chunk, int chunk_off, int chunk_T, bool& have_prev) {
     MtpState& m = E.mtp;
-    if (!m.loaded) return;
+    if (!m.loaded || m.look_only) return;
     const int first_cell = std::max(0, (Pn - 1) - m.W_mtp);
     const int c_beg = have_prev ? (chunk_off - 1) : chunk_off;
     const int c_end = chunk_off + chunk_T - 1;
@@ -958,7 +977,7 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
         src = 1;
         ++m.look_cycles;
         m.look_drafted += static_cast<uint64_t>(K);
-    } else if (!calibrating && budget > 1 && max_win > 0) {
+    } else if (!m.look_only && !calibrating && budget > 1 && max_win > 0) {
         ++m.since_mtp;
         if (m.mtp_rate_ratio >= eff_gate || m.since_mtp >= m.mtp_probe_every) {
             m.since_mtp = 0;
@@ -1085,14 +1104,14 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     const int pos0 = E.past;
 
     if (peer0 && h_stage) {
-        peer0->record_hist = (K > 0);
+        peer0->record_hist = (K > 0) && !m.look_only;
         peer0->forward_stage0(vt, T, h_stage);
         peer0->record_hist = false;
-        E.record_hist = (K > 0);
+        E.record_hist = (K > 0) && !m.look_only;
         E.forward_stage1(h_stage, T, nullptr, T, true);
         E.record_hist = false;
     } else {
-        E.record_hist = (K > 0);
+        E.record_hist = (K > 0) && !m.look_only;
         E.prefill_chunk(vt, T, true, T);
         E.record_hist = false;
     }
@@ -1178,12 +1197,14 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     // Update LOOK history + dynamic context arena + sync MTP 8K KV ring + save h_prev
     if (n_acc > 0) mtp_note_tokens(E, chain, n_acc);
     mtp_note_tokens(E, &bonus, 1);
-    if (!mtp_cell_done) {
-        // When LOOK, calibrating, or paused OFF skipped mtp_draft_step(y_cur), append (y_cur, h_prev) to keep m.mpos 100% synced!
-        mtp_forward_batch(E, &y_cur, m.h_prev, 1, true);
+    if (!m.look_only) {
+        if (!mtp_cell_done) {
+            // When LOOK, calibrating, or paused OFF skipped mtp_draft_step(y_cur), append (y_cur, h_prev) to keep m.mpos 100% synced!
+            mtp_forward_batch(E, &y_cur, m.h_prev, 1, true);
+        }
+        if (n_acc > 0) mtp_forward_batch(E, chain, E.hfin_raw, n_acc, true);
+        E.q.memcpy(m.h_prev, E.hfin_raw + static_cast<size_t>(n_acc) * E.D, static_cast<size_t>(E.D) * 4);
     }
-    if (n_acc > 0) mtp_forward_batch(E, chain, E.hfin_raw, n_acc, true);
-    E.q.memcpy(m.h_prev, E.hfin_raw + static_cast<size_t>(n_acc) * E.D, static_cast<size_t>(E.D) * 4);
     m.t_post += now_s() - tp0;
     return static_cast<int>(emitted.size());
 }
