@@ -13,10 +13,10 @@
     默认配置：
       - STRATA_PORTABLE=ON       便携式构建，AVX2 基线
       - STRATA_SYCL_PARITY=OFF   跳过内核自检测试（需显卡）
-      - STRATA_SYCL_AOT 默认空    JIT 编译 SPIR-V；指定 bmg-g21 可为 B580 等做 AOT
+      - STRATA_SYCL_AOT 默认 bmg-g21  AOT 编译（B580/B570/Pro B60）；官方 Windows q4_lite 包要求 AOT、无 SPIR-V 回退
 
 .PARAMETER Aot
-    AOT 目标，默认空（JIT）。B580/B570/Pro B60 用 bmg-g21；Pro B70 用 bmg-g31。
+    AOT 目标，默认 bmg-g21（B580/B570/B50/B60）。Pro B70 用 bmg-g31；传空字符串（-Aot ""）才回到 JIT（未 AOT 时 q4_lite 长 prompt prefill 实测慢 9–21%）。
 
 .PARAMETER Parity
     是否编译内核自检测试，默认关闭。
@@ -38,12 +38,13 @@
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File build-sycl-windows.ps1
-    powershell -NoProfile -ExecutionPolicy Bypass -File build-sycl-windows.ps1 -Aot bmg-g21
+    powershell -NoProfile -ExecutionPolicy Bypass -File build-sycl-windows.ps1 -Aot bmg-g31
+    powershell -NoProfile -ExecutionPolicy Bypass -File build-sycl-windows.ps1 -Aot ""   # 仅调试：回到 JIT
     powershell -NoProfile -ExecutionPolicy Bypass -File build-sycl-windows.ps1 `
         -OneApiVersion "2026.1" -BuildDir "build-sycl-2026.1"
 #>
 param(
-    [string]$Aot = "",
+    [string]$Aot = "bmg-g21",
     [switch]$Parity,
     [int]$Jobs = 4,
     # oneAPI 根目录。留空用默认安装位置。
@@ -137,6 +138,7 @@ $incDirs = @(
     $ucrtInc,
     $sharedInc,
     (Join-Path $sdkInc "um"),
+    (Join-Path $sdkInc "winrt"),   # STRATA_WINDOWS_PATCH: 本机 SDK 把 wrl/client.h 放在 winrt/，上游 expert_cache.cpp 需要它
     (Join-Path $cmpRoot "include"),
     (Join-Path $mklRoot "include"),
     (Join-Path $tbbRoot "include"),
