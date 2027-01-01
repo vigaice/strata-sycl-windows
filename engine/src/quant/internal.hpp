@@ -34,7 +34,10 @@ inline float ue4m3_formula(uint8_t x) {
     if (x == 0 || x == 0x7F) return 0.0f;
     const int exp = (x >> 3) & 0xF;
     const int man = x & 0x7;
-    const float raw = exp == 0 ? std::ldexp((float) man, -9) : std::ldexp(1.0f + (float) man / 8.0f, exp - 7);
+    // STRATA_WINDOWS_PATCH: 静态初始化里避开 ldexp，icx 2026.1 不折叠会留下无法解析的 ldexpf。
+    const auto pow2i = [](int e) { return f32_from_bits((uint32_t) (e + 127) << 23); };
+    const float raw = exp == 0 ? (float) man * pow2i(-9)
+                               : (1.0f + (float) man * 0.125f) * pow2i(exp - 7);
     return raw * 0.5f;
 }
 struct Ue4m3Table {

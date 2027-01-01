@@ -218,7 +218,6 @@ inline IntelGpuGen intel_gpu_gen(const sycl::device& d) {
     }
     return IntelGpuGen::Unknown;
 }
-
 // #7135: BMG-G21 (Arc B580 / B570 / Pro B50, PCI 0xE200..0xE21F) and integrated Xe2/Xe3 GPUs vs discrete BMG-G31 (Arc Pro B60 / B65 / B70, 0xE220+).
 inline bool intel_gpu_bmg_g21(const sycl::device& d) {
     if (!d.is_gpu()) return false;
@@ -243,6 +242,15 @@ inline bool intel_gpu_bmg_g21(const sycl::device& d) {
         }
     }
     return false;
+}
+
+// STRATA_WINDOWS_PATCH: Windows 没有 /sys/class/drm，intel_gpu_driver() 恒为空；
+// 此时按设备世代判断该卡是否会因读取 pageable 主机内存而 page-fault。
+inline bool intel_gpu_pageable_host_faults(const sycl::device& d) {
+    const std::string& drv = intel_gpu_driver();
+    if (drv == "xe") return true;
+    if (!drv.empty()) return false;   // i915: 内核可以读普通主机内存
+    return intel_gpu_gen(d) == IntelGpuGen::Battlemage;
 }
 // The Battlemage decode controls of PR #4185 (glorysdj): unset = `bm_default` for a Battlemage device and off for every other
 // device (Arc A-series included); a set value turns the control on ("1") or off ("0") whatever the device, as before. The

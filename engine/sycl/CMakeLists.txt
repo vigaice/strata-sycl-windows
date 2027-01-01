@@ -21,6 +21,14 @@ endif()
 project(strata_sycl VERSION ${STRATA_SYCL_VERSION} LANGUAGES C CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/strata_symbols.cmake)   # -DSTRATA_KEEP_SYMBOLS=ON: host debug information, same machine code
 set(STRATA_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
+# STRATA_WINDOWS_PATCH: DPC++ 不接受 /MT 与 -fsycl 同用，便携构建链接动态 CRT。
+if(MSVC)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+endif()
+# STRATA_WINDOWS_PATCH: 屏蔽 windows.h 的 min/max 宏，否则破坏 std::numeric_limits<>::min()。
+if(MSVC)
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+endif()
 include(${STRATA_ROOT}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name> (default flash_next, no flag added)
 set(_strata_is_q4_lite OFF)
 if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
@@ -395,6 +403,11 @@ list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/b70_xmx_esimd.
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/vhead_bitplane_esimd.dp.cpp)  # port-only: Xe2 ESIMD INT8 DPAS bitplane LM head Stage 1
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/vhead_bitplane_sycl.dp.cpp)   # port-only: Xe2 bitplane LM head repack & Stage 2 exact refiner
 add_library(strata_kernels STATIC ${_kernels})
+# STRATA_WINDOWS_PATCH: clang-cl 下分组专家保持乘加分离舍入。
+if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM" AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/s2_expert_grouped.dp.cpp
+    PROPERTIES COMPILE_OPTIONS "/clang:-ffp-contract=off")
+endif()
 target_include_directories(strata_kernels PRIVATE ${STRATA_ROOT}/third_party/ggml)
 target_link_libraries(strata_kernels PUBLIC strata_core)
 
@@ -512,8 +525,13 @@ if(STRATA_SYCL_NO_ONEMKL)
   message(STATUS "Strata SYCL: no oneMKL (own XMX dense GEMM)")
 else()
   if(WIN32)
-    target_compile_options(strata_prefill PUBLIC -Qmkl=sequential)
-    target_link_options(strata_prefill PUBLIC -Qmkl=sequential)
+    set(_mkl_sequential -Qmkl=sequential)
+    # STRATA_WINDOWS_PATCH: clang-cl 前端用 /Qmkl=sequential。
+    if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+      set(_mkl_sequential /Qmkl=sequential)
+    endif()
+    target_compile_options(strata_prefill PUBLIC ${_mkl_sequential})
+    target_link_options(strata_prefill PUBLIC ${_mkl_sequential})
     target_link_libraries(strata_prefill PUBLIC mkl_sycl_blas_dll.lib)
   else()
     target_compile_options(strata_prefill PUBLIC -qmkl=sequential)
@@ -654,6 +672,13 @@ message(STATUS "Strata SYCL: Battlemage TLA routed experts: ${_expert_tla_enable
 
 strata_resolve(_main src/program/generate.cpp)
 add_executable(strata ${_main})
+# STRATA_WINDOWS_PATCH: UTF-8 代码页清单，保证中文路径与输出正常。
+if(MSVC)
+  target_sources(strata PRIVATE ${STRATA_ROOT}/cmake/strata-utf8.manifest)
+endif()
+# STRATA_WINDOWS_PATCH: 客户端的 valid_package() 要求包内三个 exe 齐全。
+add_executable(strata-device src/core/device_info_main.cpp)
+target_link_libraries(strata-device PRIVATE strata_includes)
 target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec)
 if(MSVC)
   target_link_options(strata PRIVATE "LINKER:/STACK:8388608")
